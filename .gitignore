@@ -235,3 +235,4 @@ admin/bot_instance_status.txt
 admin/admin_server_status.txt
 plugins/YujieSajiao/cache/
 **/config.toml.bak
+backup_*/
