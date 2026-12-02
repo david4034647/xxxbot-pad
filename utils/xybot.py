@@ -5,6 +5,9 @@ import asyncio
 import io
 import html
 import re
+import os
+import base64
+import time
 
 from loguru import logger
 
@@ -44,6 +47,12 @@ class XYBot:
                 main_config = {}
 
         self.ignore_protection = main_config.get("XYBot", {}).get("ignore-protection", False)
+
+        # 读取群聊唤醒词配置
+        xybot_config = main_config.get("XYBot", {})
+        self.group_wakeup_words = xybot_config.get("group-wakeup-words", ["bot"])
+        self.enable_group_wakeup = xybot_config.get("enable-group-wakeup", True)
+        logger.info(f"群聊唤醒词: {self.group_wakeup_words}, 启用状态: {self.enable_group_wakeup}")
 
         # 从配置文件中读取消息过滤设置
         try:
@@ -103,6 +112,9 @@ class XYBot:
 
         try:
             logger.info(f"开始获取群 {group_wxid} 的成员列表")
+
+            if getattr(self.bot, "protocol", None) == "gewe":
+                return await self.bot.get_chatroom_member_list(group_wxid)
 
             # 直接调用微信API获取群成员列表
             try:
@@ -508,7 +520,7 @@ class XYBot:
 
     async def process_text_message(self, message: Dict[str, Any]):
         """处理文本消息"""
-        message["Content"] = message.get("Content", {}).get("string", "")
+        message["Content"] = message.get("Content", {}).get("string", "").replace("\n", " ").strip()
 
         if message["FromWxid"].endswith("@chatroom"):  # 群聊消息
             message["IsGroup"] = True
@@ -571,10 +583,12 @@ class XYBot:
                     message.get("MsgId", ""), message["FromWxid"],
                     message["SenderWxid"], message["Ats"], message["Content"])
 
+        # 检查是否需要处理该消息（群聊唤醒词检查）
+        should_process = await self.check_group_wakeup_word(message)
+
         # 群聊消息和私聊消息都处理
         # 无论是否@机器人，都处理消息
-
-        if self.ignore_check(message["FromWxid"], message["SenderWxid"]):
+        if should_process and self.ignore_check(message["FromWxid"], message["SenderWxid"]):
             if self.ignore_protection or not protector.check(14400):
                 await EventManager.emit("text_message", self.bot, message)
             else:
@@ -625,6 +639,9 @@ class XYBot:
                 length = img_element.get('length')
                 md5 = img_element.get('md5')
                 logger.debug(f"解析图片XML成功: aeskey={aeskey}, length={length}, md5={md5}")
+
+                # 保存MD5信息到消息中，方便后续使用
+                message["ImageMD5"] = md5
         except Exception as e:
             logger.error("解析图片消息失败: {}, 内容: {}", e, message["Content"])
             return
@@ -695,11 +712,52 @@ class XYBot:
                 except Exception as e2:
                     logger.error(f"备用方法下载图片也失败: {e2}")
 
+        # 如果成功获取图片数据且有MD5值，保存到files目录
+        image_data = None
+        if message["Content"] and isinstance(message["Content"], str) and message["ImageMD5"]:
+            try:
+                # 解码base64获取图片数据
+                import base64
+                image_data = base64.b64decode(message["Content"])
+
+                # 确保files目录存在
+                files_dir = os.path.join(os.getcwd(), "files")
+                os.makedirs(files_dir, exist_ok=True)
+
+                # 根据MD5值生成文件名
+                file_extension = self._get_image_extension(image_data)
+                file_name = f"{message['ImageMD5']}.{file_extension}"
+                file_path = os.path.join(files_dir, file_name)
+
+                # 保存图片文件
+                with open(file_path, "wb") as f:
+                    f.write(image_data)
+                logger.info(f"图片已保存到: {file_path}")
+
+                # 将文件路径添加到消息中，方便后续使用
+                message["ImagePath"] = file_path
+            except Exception as save_error:
+                logger.error(f"保存图片文件失败: {save_error}")
+
         if self.ignore_check(message["FromWxid"], message["SenderWxid"]):
             if self.ignore_protection or not protector.check(14400):
                 await EventManager.emit("image_message", self.bot, message)
             else:
                 logger.warning("风控保护: 新设备登录后4小时内请挂机")
+
+    def _get_image_extension(self, image_data):
+        """根据图片数据判断文件扩展名"""
+        try:
+            from PIL import Image
+            import io
+
+            # 尝试打开图片并获取格式
+            img = Image.open(io.BytesIO(image_data))
+            fmt = img.format.lower() if img.format else "jpg"
+            return fmt
+        except Exception as e:
+            logger.error(f"获取图片格式失败: {e}")
+            return "jpg"  # 默认返回jpg
 
     async def process_voice_message(self, message: Dict[str, Any]):
         """处理语音消息"""
@@ -796,7 +854,10 @@ class XYBot:
             is_group=message["IsGroup"]
         )
 
-        if self.ignore_check(message["FromWxid"], message["ActualUserWxid"]):
+        # 检查是否需要处理该消息（群聊唤醒词检查）
+        should_process = await self.check_group_wakeup_word(message)
+
+        if should_process and self.ignore_check(message["FromWxid"], message["ActualUserWxid"]):
             if self.ignore_protection or not protector.check(14400):
                 await EventManager.emit("emoji_message", self.bot, message)
             else:
@@ -1159,9 +1220,25 @@ class XYBot:
         # 检查消息是否包含Ats字段，并且机器人的wxid在Ats列表中
         if "Ats" in message and self.wxid in message["Ats"]:
             # 尝试从消息内容中移除@部分
-            # 常见的机器人名称列表
-            robot_names = ["小小x", "小x", "机器人"]
-            if self.nickname:
+            # 从main_config.toml中读取机器人名称列表
+            robot_names = []
+            try:
+                # 读取main_config.toml中的配置
+                import tomllib
+                with open("main_config.toml", "rb") as f:
+                    main_config = tomllib.load(f)
+                    robot_names = main_config.get("XYBot", {}).get("robot-names", [])
+                    logger.debug(f"从main_config.toml中读取到机器人名称列表: {robot_names}")
+            except Exception as e:
+                logger.error(f"读取main_config.toml中的机器人名称失败: {e}")
+
+            # 如果配置文件中没有设置或读取失败，使用默认值
+            if not robot_names:
+                robot_names = ["小小x", "小x", "机器人"]
+                logger.debug(f"使用默认机器人名称列表: {robot_names}")
+
+            # 添加机器人自己的昵称
+            if self.nickname and self.nickname not in robot_names:
                 robot_names.append(self.nickname)
 
             # 尝试从群成员列表中获取机器人的群昵称
@@ -1487,6 +1564,54 @@ class XYBot:
             message["Content"] = original_message_content
 
         return False
+
+    async def check_group_wakeup_word(self, message: Dict[str, Any]) -> bool:
+        """检查群聊消息是否包含唤醒词
+
+        Args:
+            message: 消息字典
+
+        Returns:
+            bool: 如果消息应该被进一步处理返回True，否则返回False
+        """
+        # 如果不是群聊消息或者未启用群聊唤醒词功能，直接返回True（继续处理）
+        if not message.get("IsGroup", False) or not self.enable_group_wakeup:
+            return True
+
+        content = message.get("Content", "").strip()
+        # 检查消息是否以任一唤醒词开头
+        for wakeup_word in self.group_wakeup_words:
+            if content.lower().startswith(wakeup_word.lower()):
+                # 移除唤醒词，保留实际命令内容
+                message["OriginalContent"] = message["Content"]
+                message["Content"] = content[len(wakeup_word):].strip()
+                logger.info(f"检测到群聊唤醒词: {wakeup_word}, 处理后内容: {message['Content']}")
+
+                # 将机器人的wxid添加到Ats列表中，模拟@机器人的效果
+                if self.wxid and self.wxid not in message.get("Ats", []):
+                    message["Ats"] = message.get("Ats", []) + [self.wxid]
+                    logger.debug(f"将机器人wxid {self.wxid} 添加到Ats列表中，模拟@机器人效果")
+
+                # 尝试找到并调用Dify插件处理该消息
+                from utils.plugin_manager import plugin_manager
+                from utils.event_manager import EventManager  # 导入事件管理器
+
+                # 创建一个临时消息对象，避免修改原消息
+                temp_message = message.copy()
+
+                # 直接触发事件系统的text_message事件，让所有插件处理该消息
+                # 这将确保消息只被处理一次
+                if self.ignore_protection or not protector.check(14400):
+                    # 异步触发事件，但不等待结果
+                    asyncio.create_task(EventManager.emit("text_message", self.bot, temp_message))
+                else:
+                    logger.warning("风控保护: 新设备登录后4小时内请挂机")
+
+                # 返回False，表示消息已经被处理，不需要继续处理
+                return False
+
+        # 没有唤醒词，返回True让消息继续传递给处理链
+        return True
 
     def ignore_check(self, FromWxid: str, SenderWxid: str):
         # 过滤公众号消息（公众号wxid通常以gh_开头）

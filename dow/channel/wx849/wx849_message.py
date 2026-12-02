@@ -3,6 +3,7 @@ import time
 import json
 import xml.etree.ElementTree as ET
 from typing import Dict, Any
+from common.log import logger
 
 from bridge.context import ContextType
 from channel.chat_message import ChatMessage
@@ -31,6 +32,7 @@ class WX849Message(ChatMessage):
 
         # 提取消息内容
         self.content = self._get_string_value(msg.get("content", msg.get("Content", "")))
+        logger.info(f"[WX849Message] content:{self.content}  msg:{msg}")
 
         # 获取消息类型
         self.msg_type = msg.get("type", msg.get("Type", msg.get("MsgType", 0)))

@@ -6,6 +6,7 @@ import sys
 import time
 import tomllib
 from pathlib import Path
+from datetime import datetime, timedelta
 
 from loguru import logger
 
@@ -127,6 +128,19 @@ async def bot_core():
         logger.error(f"读取主设置失败: {e}")
         return
 
+    if config.get("Protocol", {}).get("version") == "gewe":
+        from WechatAPI.gewe import GeWeClient
+        bot = GeWeClient()
+        while True:
+            try:
+                await bot.open()
+                break
+            except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
+                update_bot_status("waiting_login", "等待 GeWe 云端节点上线")
+                logger.warning("GeWe 节点暂不可用，30 秒后重试: {}", exc)
+                await asyncio.sleep(30)
+        return await run_connected_bot(bot, config)
+
     # 启动WechatAPI服务
     # server = WechatAPI.WechatAPIServer()
     api_config = config.get("WechatAPIServer", {})
@@ -174,8 +188,8 @@ async def bot_core():
             logger.error(f"加载855协议客户端失败: {e}")
             logger.warning("回退使用默认客户端")
             bot = WechatAPI.WechatAPIClient(api_host, api_config.get("port", 9000))
-    elif protocol_version == "ipad":
-        # iPad版本使用Client3
+    elif protocol_version == "ipad" or protocol_version == "Mac":
+        # iPad/Mac版本使用Client3
         try:
             # 尝试导入Client3
             import sys
@@ -186,19 +200,19 @@ async def bot_core():
 
             # 检查Client3是否存在
             if (client3_path / "__init__.py").exists():
-                logger.info("WechatAPI Client3目录存在，使用iPad协议客户端")
+                logger.info(f"WechatAPI Client3目录存在，使用{protocol_version}协议客户端")
                 # 尝试导入客户端3
                 # 使用直接导入的方式
                 from WechatAPI.Client3 import WechatAPIClient as WechatAPIClient3
 
                 # 使用Client3
                 bot = WechatAPIClient3(api_host, api_config.get("port", 9000))
-                logger.success("成功加载iPad协议客户端")
+                logger.success(f"成功加载{protocol_version}协议客户端")
             else:
                 logger.warning("WechatAPI Client3目录不存在，回退使用默认客户端")
                 bot = WechatAPI.WechatAPIClient(api_host, api_config.get("port", 9000))
         except Exception as e:
-            logger.error(f"加载iPad协议客户端失败: {e}")
+            logger.error(f"加载{protocol_version}协议客户端失败: {e}")
             logger.warning("回退使用默认客户端")
             bot = WechatAPI.WechatAPIClient(api_host, api_config.get("port", 9000))
     else:
@@ -278,7 +292,7 @@ async def bot_core():
                                 # 根据协议版本选择不同的 API 路径
                                 if protocol_version == "855":
                                     api_base = "/api"
-                                elif protocol_version == "ipad":
+                                elif protocol_version == "ipad" or protocol_version == "Mac":
                                     api_base = "/api"
                                 else:
                                     api_base = "/VXAPI"
@@ -485,6 +499,10 @@ async def bot_core():
 
     logger.info("登录设备信息: device_name: {}  device_id: {}", device_name, device_id)
 
+    return await run_connected_bot(bot, config)
+
+
+async def run_connected_bot(bot, config):
     logger.success("登录成功")
 
     # 更新状态为在线
@@ -511,16 +529,17 @@ async def bot_core():
     # ========== 登录完毕 开始初始化 ========== #
 
     # 开启自动心跳
-    try:
-        success = await bot.start_auto_heartbeat()
-        if success:
-            logger.success("已开启自动心跳")
-        else:
-            logger.warning("开启自动心跳失败")
-    except ValueError:
-        logger.warning("自动心跳已在运行")
-    except Exception as e:
-        logger.warning("自动心跳已在运行:{}",e)
+    if config.get("Protocol", {}).get("version") != "gewe":
+        try:
+            success = await bot.start_auto_heartbeat()
+            if success:
+                logger.success("已开启自动心跳")
+            else:
+                logger.warning("开启自动心跳失败")
+        except ValueError:
+            logger.warning("自动心跳已在运行")
+        except Exception as e:
+            logger.warning("自动心跳已在运行:{}",e)
 
     # 初始化机器人
     xybot = XYBot(bot)
@@ -544,11 +563,41 @@ async def bot_core():
     scheduler.start()
     logger.success("定时任务已启动")
 
+    # 添加图片文件自动清理任务
+    try:
+        from utils.files_cleanup import FilesCleanup
+
+        # 获取清理天数配置
+        cleanup_days = config.get("XYBot", {}).get("files-cleanup-days", 7)
+
+        if cleanup_days > 0:
+            # 创建清理任务
+            cleanup_task = FilesCleanup.schedule_cleanup(config)
+
+            # 添加到定时任务，每天执行一次
+            scheduler.add_job(
+                cleanup_task,
+                'interval',
+                hours=24,
+                id='files_cleanup',
+                next_run_time=datetime.now() + timedelta(minutes=5)  # 系统启动5分钟后执行第一次清理
+            )
+            logger.success(f"已添加图片文件自动清理任务，清理天数: {cleanup_days}天，每24小时执行一次")
+        else:
+            logger.info("图片文件自动清理功能已禁用 (files-cleanup-days = 0)")
+    except Exception as e:
+        logger.error(f"添加图片文件自动清理任务失败: {e}")
+
     # 加载插件目录下的所有插件
     loaded_plugins = await plugin_manager.load_plugins_from_directory(bot, load_disabled_plugin=False)
     logger.success(f"已加载插件: {loaded_plugins}")
 
     # ========== 开始接受消息 ========== #
+
+    if config.get("Protocol", {}).get("version") == "gewe":
+        update_bot_status("ready", "GeWe 节点在线，等待微信回调")
+        await bot.consume(xybot)
+        return xybot
 
     # 先接受堆积消息
     logger.info("处理堆积消息中")

@@ -132,8 +132,26 @@ config = {
     "password": "admin123",
     "debug": False,
     "secret_key": "xybotv2_admin_secret_key",
-    "max_history": 1000
+    "max_history": 1000,
+    "log_level": "INFO"  # 默认日志级别
 }
+
+# 设置日志级别函数
+def set_log_level(level):
+    """设置日志级别"""
+    # 注意：此函数不再重新配置日志处理器，只是更新日志级别
+    # 因为日志处理器已经在main.py中配置好了
+
+    # 获取所有现有的日志处理器
+    handlers = logger._core.handlers
+
+    # 更新控制台日志处理器的级别
+    for handler_id, handler in handlers.items():
+        # 只更新控制台日志处理器的级别，文件日志处理器保持DEBUG级别
+        if hasattr(handler, "_sink") and handler._sink == sys.stderr:
+            handler._level = logger.level(level).no
+
+    logger.info(f"管理后台日志级别已设置为: {level}")
 
 # WebSocket连接
 active_connections: List[WebSocket] = []
@@ -182,6 +200,10 @@ def load_config():
                         config["password"] = admin_config["password"]
                     if "debug" in admin_config:
                         config["debug"] = admin_config["debug"]
+                    if "log_level" in admin_config:
+                        config["log_level"] = admin_config["log_level"]
+                        # 使用设置日志级别函数
+                        set_log_level(admin_config["log_level"])
                     logger.info(f"从main_config.toml加载管理后台配置: {main_config_path}")
         else:
             # 如果main_config.toml不存在或没有Admin部分，尝试从config.json加载
@@ -1099,14 +1121,14 @@ def setup_routes():
     # 导入并注册切换账号相关路由
     try:
         # 使用绝对导入
-        from switch_account_api import register_switch_account_routes
+        from .switch_account_api import register_switch_account_routes
 
         # 然后注册路由，传入check_auth函数和更新机器人状态的函数
         register_switch_account_routes(app, check_auth, update_bot_status)
         logger.info("切换账号API路由注册成功")
 
         # 导入并注册系统配置API路由
-        from system_config_api import router as system_config_router
+        from .system_config_api import router as system_config_router
         app.include_router(system_config_router)
         logger.info("系统配置API路由注册成功")
     except Exception as e:
@@ -1116,7 +1138,7 @@ def setup_routes():
 
     # 导入并注册重启系统路由
     try:
-        from restart_api import register_restart_routes, restart_system
+        from .restart_api import register_restart_routes, restart_system
         register_restart_routes(app, check_auth)
         logger.info("重启系统API路由注册成功")
     except Exception as e:
@@ -1126,7 +1148,7 @@ def setup_routes():
 
     # 导入并注册账号管理路由
     try:
-        from account_manager import register_account_manager_routes
+        from .account_manager import register_account_manager_routes
         register_account_manager_routes(app, check_auth, update_bot_status, restart_system)
         logger.info("账号管理API路由注册成功")
 
@@ -2414,8 +2436,8 @@ except:
     # 插件市场API配置
     PLUGIN_MARKET_API = {
         "BASE_URL": "http://xianan.xin:1562/api",  # 从https改为http
-        "LIST": "/plugins?status=approved",
-        "SUBMIT": "/plugins",
+        "LIST": "/plugins/?status=approved",  # 添加尾部斜杠，避免重定向
+        "SUBMIT": "/plugins/",  # 添加尾部斜杠，避免重定向
         "INSTALL": "/plugins/install/",
         "CACHE_FILE": os.path.join(current_dir, "_cache", "plugin_market.json"),
         "CACHE_DIR": os.path.join(current_dir, "_cache"),
@@ -2487,7 +2509,8 @@ except:
                     # 请求远程API
                     response = await client.get(
                         f"{PLUGIN_MARKET_API['BASE_URL']}{PLUGIN_MARKET_API['LIST']}",
-                        headers=headers
+                        headers=headers,
+                        follow_redirects=True  # 允许重定向
                     )
 
                     response.raise_for_status()
@@ -2595,7 +2618,8 @@ except:
                     response = await client.post(
                         f"{PLUGIN_MARKET_API['BASE_URL']}{PLUGIN_MARKET_API['SUBMIT']}",
                         headers=headers,
-                        json=data
+                        json=data,
+                        follow_redirects=True  # 允许重定向
                     )
 
                     response.raise_for_status()
@@ -2802,7 +2826,8 @@ except:
                             response = await client.post(
                                 f"{PLUGIN_MARKET_API['BASE_URL']}{PLUGIN_MARKET_API['SUBMIT']}",
                                 headers=headers,
-                                json=data
+                                json=data,
+                                follow_redirects=True  # 允许重定向
                             )
 
                             if response.status_code == 200:
@@ -2839,7 +2864,8 @@ except:
                         # 请求远程API
                         response = await client.get(
                             f"{PLUGIN_MARKET_API['BASE_URL']}{PLUGIN_MARKET_API['LIST']}",
-                            headers=headers
+                            headers=headers,
+                            follow_redirects=True  # 允许重定向
                         )
 
                         if response.status_code == 200:
@@ -7158,6 +7184,10 @@ def start_server(host_arg=None, port_arg=None, username_arg=None, password_arg=N
     if debug_arg is not None:
         config["debug"] = debug_arg
 
+    # 设置日志级别
+    if "log_level" in config:
+        set_log_level(config["log_level"])
+
     # 初始化应用
     init_app()
 
@@ -7537,14 +7567,15 @@ def get_bot(wxid):
                 async with aiohttp.ClientSession() as session:
                     try:
                         # 使用插件市场API配置
-                        url = f"{PLUGIN_MARKET_API['BASE_URL']}/plugins/submit"
+                        url = f"{PLUGIN_MARKET_API['BASE_URL']}/plugins/submit/"  # 添加尾部斜杠，避免重定向
                         logger.info(f"正在同步插件到服务器: {url}")
 
                         async with session.post(
                             url,
                             json=plugin_data,
                             timeout=10,
-                            ssl=False  # 明确指定不使用SSL
+                            ssl=False,  # 明确指定不使用SSL
+                            allow_redirects=True  # 允许重定向
                         ) as response:
                             if response.status == 200:
                                 # 删除本地文件
@@ -7562,13 +7593,20 @@ def get_bot(wxid):
         try:
             async with aiohttp.ClientSession() as session:
                 try:
-                    # 使用插件市场API配置
-                    url = f"{PLUGIN_MARKET_API['BASE_URL']}/plugins"
+                    # 使用插件市场API配置，使用正确的URL格式
+                    url = f"{PLUGIN_MARKET_API['BASE_URL']}{PLUGIN_MARKET_API['LIST']}"
+                    # 添加尾部斜杠以避免重定向（如果没有查询参数）
+                    if not url.endswith('/') and '?' not in url:
+                        url += '/'
                     logger.info(f"正在缓存插件市场数据: {url}")
 
-                    async with session.get(url, timeout=10, ssl=False) as response:
+                    async with session.get(url, timeout=10, ssl=False, allow_redirects=True) as response:
                         if response.status == 200:
                             data = await response.json()
+
+                            # 确保缓存目录存在
+                            cache_dir = os.path.dirname(os.path.join(current_dir, 'plugin_market_cache.json'))
+                            os.makedirs(cache_dir, exist_ok=True)
 
                             # 保存到本地缓存
                             cache_path = os.path.join(current_dir, 'plugin_market_cache.json')
@@ -7606,7 +7644,7 @@ def get_bot(wxid):
     # 插件市场API配置
     PLUGIN_MARKET_API = {
         "BASE_URL": "http://xianan.xin:1562/api",  # 从https改为http
-        "LIST": "/plugins?status=approved",
+        "LIST": "/plugins/?status=approved",  # 添加尾部斜杠，避免重定向
         "DETAIL": "/plugins/",
         "INSTALL": "/plugins/install/",
     }

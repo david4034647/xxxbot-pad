@@ -1,0 +1,61 @@
+{
+  "success": true,
+  "data": [
+    {
+      "wxid": "weixin",
+      "name": "微信团队",
+      "nickname": "微信团队",
+      "remark": null,
+      "avatar": "https://wx.qlogo.cn/mmhead/ver_1/8naic3TsticGM49wvC66whnUlk5SkU5cbvlicOI3uhNECVIKJXGBDkyJPG7LkYl1H8ukBTwdt9G6EjNzaiauE4ajnQicEGk2RnBicegaHlpcmPMjzYusKa9p3SXfibFOhqk0fOib39Vrf1ht9yljASCBsQujzw/132",
+      "type": "friend",
+      "online": true,
+      "starred": false
+    },
+    {
+      "wxid": "fmessage",
+      "name": "朋友推荐消息",
+      "nickname": "朋友推荐消息",
+      "remark": null,
+      "avatar": "https://wx.qlogo.cn/mmhead/ver_1/Bvej05WpDBXPBfYlynD7pgP5JEBcmmcdt4yPicicIBgjibOWPHesdgotBEmOdBojFl8hyuAznHrGiaRDJLvMIY1Jvw/132",
+      "type": "friend",
+      "online": true,
+      "starred": false
+    },
+    {
+      "wxid": "medianote",
+      "name": "语音记事本",
+      "nickname": "语音记事本",
+      "remark": null,
+      "avatar": "https://wx.qlogo.cn/mmhead/ver_1/LIDMGxialmkz0o3nnkicWm6yicNHvUowrxHOicdjOM0CogLKxoMarrhMmP0kySPibZC7DqHzSfGicuvLBLU2bFZl5OWQ/132",
+      "type": "friend",
+      "online": true,
+      "starred": false
+    },
+    {
+      "wxid": "wxid_rb7wpqy87xmb22",
+      "name": "德不雷༄೭౨༣ᖗᖘ୨୧",
+      "nickname": "德不雷༄೭౨༣ᖗᖘ୨୧",
+      "remark": null,
+      "avatar": "https://wx.qlogo.cn/mmhead/ver_1/2G9OS9dXxNelRhL4RfSZLqIob1PY3lIgWdehGda791TibvQjnoFWxibmP7vaLttfgVicwZDMcbxHxWsLScvLputyyqeHYenChxQIsTDs1lUtUw2ZzfkOjHiakQJv0rOfIiakd/132",
+      "type": "friend",
+      "online": true,
+      "starred": false
+    },
+    {
+      "wxid": "david4034647",
+      "name": "代伟",
+      "nickname": "代伟",
+      "remark": null,
+      "avatar": "https://wx.qlogo.cn/mmhead/ver_1/9f10SJNiaZcyG4JYnciap5D8JCSgfu8dOSTRudT0PMvRw2zlCQqIQY5eePdqicc9m1qSlSJGQcHZBF08DjL8vv8zA/132",
+      "type": "friend",
+      "online": true,
+      "starred": false
+    }
+  ],
+  "timestamp": 1796207690,
+  "pagination": {
+    "total": 5,
+    "page": 1,
+    "total_pages": 1
+  }
+}

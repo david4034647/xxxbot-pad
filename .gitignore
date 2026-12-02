@@ -217,3 +217,21 @@ WechatAPI/Client/login_stat.json
 /WechatAPIDocs/_build/html/search.html
 /WechatAPIDocs/_build/html/searchindex.js
 !/plugins/update_qr.py
+
+# === gn-dev-web: local secrets & runtime ===
+main_config.toml
+plugins/AutoSummary/config.toml
+plugins/Dify/config.toml
+plugins/DifyConversationManager/config.toml
+plugins/OpenAIAPI/config.toml
+resource/accounts/
+redis_data/
+logs/
+tmp/
+chat_history.db
+bot_status.json
+admin/bot_status.json
+admin/bot_instance_status.txt
+admin/admin_server_status.txt
+plugins/YujieSajiao/cache/
+**/config.toml.bak

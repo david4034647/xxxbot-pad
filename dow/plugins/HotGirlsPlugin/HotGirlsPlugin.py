@@ -33,7 +33,7 @@ class HotGirlsPlugin(Plugin):
         {"keywords": ["比基尼", "色诱"], "url": "https://api.317ak.com/API/tp/hstp.php", "type": ReplyType.IMAGE_URL},
         {"keywords": ["小姐姐", "美女"], "url": "https://api.317ak.com/API/tp/hstp.php", "type": ReplyType.IMAGE_URL},
         {"keywords": ["坤坤", "坤式"], "url": "https://api.317ak.com/API/tp/kun.php", "type": ReplyType.IMAGE_URL},
-        {"keywords": ["黑丝视频", "丝袜视频"], "url": "https://api.317ak.com/API/sp/hssp.php", "type": ReplyType.VIDEO_URL},
+        {"keywords": ["黑丝视频", "丝袜视频"], "url": "https://api.317ak.cn/api/sp/hssp", "type": ReplyType.VIDEO_URL},
         {"keywords": ["奶白","小瑾"], "url": "https://api.317ak.com/API/sp/xjxl.php", "type": ReplyType.VIDEO_URL},
         {"keywords": ["琳铛"], "url": "https://api.317ak.com/API/sp/ldxl.php", "type": ReplyType.VIDEO_URL},
         {"keywords": ["杂鱼川系"], "url": "https://api.317ak.com/API/sp/zycx.php", "type": ReplyType.VIDEO_URL},
@@ -59,7 +59,7 @@ class HotGirlsPlugin(Plugin):
             if any(keyword in content for keyword in api_info["keywords"]):  # 只要包含关键词就触发
                 api_url = api_info["url"]
                 reply_type = api_info["type"]
-                params = api_info.get("params", {})
+                params = api_info.get("params", {"ckey":"63UNKESY3IXQKYXIAI7L"})
 
                 try:
                     headers = {"User-Agent": "Mozilla/5.0"}
@@ -73,7 +73,7 @@ class HotGirlsPlugin(Plugin):
                         reply = Reply(ReplyType.TEXT, "获取资源失败，请稍后再试。")
                 except requests.exceptions.RequestException as e:
                     logger.error(f"[HotGirlsPlugin] 请求异常: {str(e)}")
-                    reply = Reply(ReplyType.TEXT, "网络错误，请稍后再试。")
+                    reply = Reply(ReplyType.TEXT, "有点东西。")
 
                 e_context["reply"] = reply
                 e_context.action = plugins.EventAction.BREAK_PASS

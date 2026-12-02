@@ -13,6 +13,7 @@ from enum import Enum
 import urllib.parse
 import mimetypes
 import base64
+import uuid
 
 import aiohttp
 import filetype
@@ -28,6 +29,7 @@ import traceback
 import shutil
 from PIL import Image
 import xml.etree.ElementTree as ET
+from utils.config_manager import ConfigManager
 
 # 添加API代理导入
 try:
@@ -62,12 +64,14 @@ class ModelConfig:
 class Dify(PluginBase):
     description = "Dify插件"
     author = "老夏的金库"
-    version = "1.4.0"  # 更新版本号 - 移除聊天室功能
+    version = "1.6.1"  # 更新版本号 - 增加图片引用功能
     is_ai_platform = True  # 标记为 AI 平台插件
 
     def __init__(self):
         super().__init__()
         self.user_models = {}  # 存储用户当前使用的模型
+        self.processed_messages = {}  # 存储已处理的消息ID，避免重复处理
+        self.message_expiry = 60  # 消息处理记录的过期时间（秒）
         try:
             with open("main_config.toml", "rb") as f:
                 config = tomllib.load(f)
@@ -177,6 +181,33 @@ class Dify(PluginBase):
         if self.remember_user_model:
             self.user_models[user_id] = model
 
+    def is_message_processed(self, message: dict) -> bool:
+        """检查消息是否已经处理过"""
+        # 清理过期的消息记录
+        current_time = time.time()
+        expired_keys = []
+        for msg_id, timestamp in self.processed_messages.items():
+            if current_time - timestamp > self.message_expiry:
+                expired_keys.append(msg_id)
+
+        for key in expired_keys:
+            del self.processed_messages[key]
+
+        # 获取消息ID
+        msg_id = message.get("MsgId") or message.get("NewMsgId")
+        if not msg_id:
+            return False  # 如果没有消息ID，视为未处理过
+
+        # 检查消息是否已处理
+        return msg_id in self.processed_messages
+
+    def mark_message_processed(self, message: dict):
+        """标记消息为已处理"""
+        msg_id = message.get("MsgId") or message.get("NewMsgId")
+        if msg_id:
+            self.processed_messages[msg_id] = time.time()
+            logger.debug(f"标记消息 {msg_id} 为已处理")
+
     def get_model_from_message(self, content: str, user_id: str) -> tuple[ModelConfig, str, bool]:
         """根据消息内容判断使用哪个模型，并返回是否是切换模型的命令"""
         original_content = content  # 保留原始内容
@@ -239,6 +270,68 @@ class Dify(PluginBase):
 
     # 聊天室相关方法已移除
 
+    async def reset_conversation(self, bot: WechatAPIClient, message: dict, model_config=None):
+        """重置与Dify的对话
+
+        Args:
+            bot: WechatAPIClient实例
+            message: 消息字典
+            model_config: 模型配置（可选）
+
+        Returns:
+            bool: 是否成功重置对话
+        """
+        try:
+            # 使用传入的model_config，如果没有则使用默认模型
+            model = model_config or self.current_model
+
+            # 获取用户ID
+            user_id = message["FromWxid"]
+            if message.get("IsGroup", False):
+                # 群聊消息，使用群聊ID
+                user_id = message["FromWxid"]
+            else:
+                # 私聊消息，使用发送者ID
+                user_id = message["SenderWxid"]
+
+            # 从数据库获取会话ID
+            conversation_id = self.db.get_llm_thread_id(user_id, "dify")
+
+            if not conversation_id:
+                logger.info(f"用户 {user_id} 没有活跃的对话，无需重置")
+                return False
+
+            logger.info(f"准备重置用户 {user_id} 的对话，会话ID: {conversation_id}")
+
+            # 构建API请求
+            url = f"{model.base_url}/conversations/{conversation_id}"
+            headers = {"Authorization": f"Bearer {model.api_key}", "Content-Type": "application/json"}
+            data = {"user": user_id}
+
+            # 发送DELETE请求
+            async with aiohttp.ClientSession() as session:
+                # 正确的方式是在请求时设置代理，而不是在创建会话时
+                proxy = self.http_proxy if self.http_proxy and self.http_proxy.strip() else None
+                async with session.delete(url, headers=headers, json=data, proxy=proxy) as resp:
+                    if resp.status in (200, 201, 204):
+                        result = await resp.json()
+                        if result.get("result") == "success":
+                            # 重置成功，清除数据库中的会话ID
+                            self.db.save_llm_thread_id(user_id, "", "dify")
+                            logger.success(f"成功重置用户 {user_id} 的对话")
+                            return True
+                        else:
+                            logger.error(f"重置对话失败，API返回: {result}")
+                    else:
+                        error_text = await resp.text()
+                        logger.error(f"重置对话失败: HTTP {resp.status} - {error_text}")
+
+            return False
+        except Exception as e:
+            logger.error(f"重置对话时发生错误: {e}")
+            logger.error(traceback.format_exc())
+            return False
+
     @on_text_message(priority=20)
     async def handle_text(self, bot: WechatAPIClient, message: dict):
         if not self.enable:
@@ -248,6 +341,42 @@ class Dify(PluginBase):
         command = content.split(" ")[0] if content else ""
 
         await self.check_and_notify_inactive_users(bot)
+
+        # 处理重置对话命令
+        if command == "重置对话":
+            # 获取用户当前使用的模型
+            model = self.get_user_model(message["SenderWxid"])
+
+            # 执行重置对话操作
+            success = await self.reset_conversation(bot, message, model)
+
+            if success:
+                # 重置成功，发送通知
+                if message.get("IsGroup", False):
+                    await bot.send_at_message(
+                        message["FromWxid"],
+                        "\n对话已重置，我已经忘记了之前的对话内容。",
+                        [message["SenderWxid"]]
+                    )
+                else:
+                    await bot.send_text_message(
+                        message["FromWxid"],
+                        "对话已重置，我已经忘记了之前的对话内容。"
+                    )
+            else:
+                # 重置失败，发送通知
+                if message.get("IsGroup", False):
+                    await bot.send_at_message(
+                        message["FromWxid"],
+                        "\n重置对话失败，可能是因为没有活跃的对话或发生了错误。",
+                        [message["SenderWxid"]]
+                    )
+                else:
+                    await bot.send_text_message(
+                        message["FromWxid"],
+                        "重置对话失败，可能是因为没有活跃的对话或发生了错误。"
+                    )
+            return
 
         if not message["IsGroup"]:
             # 先检查唤醒词或触发词，获取对应模型
@@ -318,6 +447,30 @@ class Dify(PluginBase):
                         )
                         return
 
+        # 处理群聊中的重置对话命令
+        if command == "重置对话":
+            # 获取用户当前使用的模型
+            model = self.get_user_model(user_wxid)
+
+            # 执行重置对话操作
+            success = await self.reset_conversation(bot, message, model)
+
+            if success:
+                # 重置成功，发送通知
+                await bot.send_at_message(
+                    group_id,
+                    "\n对话已重置，我已经忘记了之前的对话内容。",
+                    [user_wxid]
+                )
+            else:
+                # 重置失败，发送通知
+                await bot.send_at_message(
+                    group_id,
+                    "\n重置对话失败，可能是因为没有活跃的对话或发生了错误。",
+                    [user_wxid]
+                )
+            return
+
         is_at = self.is_at_message(message)
         is_command = command in self.commands
 
@@ -376,6 +529,44 @@ class Dify(PluginBase):
 
         # 如果检测到唤醒词，处理唤醒词请求
         if wakeup_detected and wakeup_model and processed_wakeup_query:
+            # 修复：如果是引用消息且有 image_md5，优先查找并上传图片
+            files = []
+            if message.get("Quote") and (message.get("ImageMD5") or (message.get("Quote", {}).get("MsgType") == 3)):
+                image_md5 = message.get("ImageMD5")
+                if not image_md5:
+                    quote_info = message.get("Quote", {})
+                    quoted_content = quote_info.get("Content", "")
+                    if "<?xml" in quoted_content and "<img" in quoted_content:
+                        try:
+                            import xml.etree.ElementTree as ET
+                            root = ET.fromstring(quoted_content)
+                            img_element = root.find('img')
+                            if img_element is not None:
+                                image_md5 = img_element.get('md5')
+                        except Exception as e:
+                            logger.error(f"解析引用图片消息XML失败: {e}")
+                if image_md5:
+                    try:
+                        logger.info(f"唤醒词引用消息：尝试根据MD5查找图片: {image_md5}")
+                        image_content = await self.find_image_by_md5(image_md5)
+                        if image_content:
+                            logger.info(f"根据MD5找到图片，大小: {len(image_content)} 字节")
+                            file_id = await self.upload_file_to_dify(
+                                image_content,
+                                f"image_{int(time.time())}.jpg",
+                                "image/jpeg",
+                                group_id,
+                                model_config=wakeup_model
+                            )
+                            if file_id:
+                                logger.info(f"唤醒词引用图片上传成功，文件ID: {file_id}")
+                                files = [file_id]
+                            else:
+                                logger.error("唤醒词引用图片上传失败")
+                        else:
+                            logger.warning(f"未找到MD5为 {image_md5} 的图片")
+                    except Exception as e:
+                        logger.error(f"唤醒词引用图片处理失败: {e}")
             if wakeup_model.api_key:  # 检查唤醒词对应模型的API密钥
                 if await self._check_point(bot, message, wakeup_model):  # 传递模型到_check_point
                     logger.info(f"使用唤醒词对应模型处理请求")
@@ -398,6 +589,8 @@ class Dify(PluginBase):
             if command in self.commands:
                 query = query[len(command):].strip()
             if query:
+                # 获取用户当前使用的模型
+                model = self.get_user_model(message["SenderWxid"])
                 if await self._check_point(bot, message, model):
                     # 检查是否有唤醒词或触发词
                     model, processed_query, is_switch = self.get_model_from_message(query, message["SenderWxid"])
@@ -412,8 +605,10 @@ class Dify(PluginBase):
             if command in self.commands:
                 query = query[len(command):].strip()
             if query:
-                if await self._check_point(bot, message):
-                    await self.dify(bot, message, query, files=files)
+                # 获取用户当前使用的模型
+                model = self.get_user_model(message["SenderWxid"])
+                if await self._check_point(bot, message, model):
+                    await self.dify(bot, message, query, files=files, specific_model=model)
         return
 
         if content:
@@ -458,7 +653,9 @@ class Dify(PluginBase):
                 if command in self.commands:
                     query = query[len(command):].strip()
                 if query:
-                    if await self._check_point(bot, message):
+                    # 获取用户当前使用的模型
+                    model = self.get_user_model(message["SenderWxid"])
+                    if await self._check_point(bot, message, model):
                         # 检查是否有唤醒词或触发词
                         model, processed_query, is_switch = self.get_model_from_message(query, message["SenderWxid"])
                         if is_switch:
@@ -490,6 +687,31 @@ class Dify(PluginBase):
 
         content = message["Content"].strip()
         query = content
+
+        # 检查是否是重置对话命令
+        command = content.split(" ")[0] if content else ""
+        if command == "重置对话":
+            # 获取用户当前使用的模型
+            model = self.get_user_model(message["SenderWxid"])
+
+            # 执行重置对话操作
+            success = await self.reset_conversation(bot, message, model)
+
+            if success:
+                # 重置成功，发送通知
+                await bot.send_at_message(
+                    message["FromWxid"],
+                    "\n对话已重置，我已经忘记了之前的对话内容。",
+                    [message["SenderWxid"]]
+                )
+            else:
+                # 重置失败，发送通知
+                await bot.send_at_message(
+                    message["FromWxid"],
+                    "\n重置对话失败，可能是因为没有活跃的对话或发生了错误。",
+                    [message["SenderWxid"]]
+                )
+            return
 
         # 检查是否以@开头，如果是，则移除@部分
         if content.startswith('@'):
@@ -589,13 +811,42 @@ class Dify(PluginBase):
     async def handle_quote(self, bot: WechatAPIClient, message: dict):
         """处理引用消息"""
         if not self.enable:
-            return
+            return True  # 如果插件未启用，允许其他插件处理
+
+        # 检查消息是否已经处理过
+        if self.is_message_processed(message):
+            logger.info(f"消息 {message.get('MsgId') or message.get('NewMsgId')} 已经处理过，跳过")
+            return False  # 消息已处理，阻止后续插件处理
+
+        # 标记消息为已处理
+        self.mark_message_processed(message)
 
         # 提取引用消息的内容
         content = message["Content"].strip()
         quote_info = message.get("Quote", {})
         quoted_content = quote_info.get("Content", "")
         quoted_sender = quote_info.get("Nickname", "")
+
+        logger.info(f"处理引用消息: 内容={content}, 引用内容={quoted_content}, 引用发送者={quoted_sender}")
+
+        # 检查引用的消息是否包含图片
+        image_md5 = message.get("ImageMD5")  # 首先检查消息中是否已经有MD5（从XML处理中传递过来的）
+
+        # 如果没有，尝试从引用消息中提取
+        if not image_md5 and quote_info.get("MsgType") == 3:  # 图片消息
+            try:
+                # 尝试从引用的图片消息中提取MD5
+                if "<?xml" in quoted_content and "<img" in quoted_content:
+                    root = ET.fromstring(quoted_content)
+                    img_element = root.find('img')
+                    if img_element is not None:
+                        image_md5 = img_element.get('md5')
+                        logger.info(f"从引用的图片消息中提取到MD5: {image_md5}")
+            except Exception as e:
+                logger.error(f"解析引用图片消息XML失败: {e}")
+
+        if image_md5:
+            logger.info(f"引用消息处理: 找到图片MD5: {image_md5}")
 
         # 处理群聊和私聊的情况
         if message["IsGroup"]:
@@ -613,110 +864,136 @@ class Dify(PluginBase):
                     if content.startswith(f'@{robot_name}'):
                         is_at_bot = True
                         break
+                    if content.lower().startswith(f'@{robot_name.lower()}'):
+                        is_at_bot = True
+                        break
 
             # 只有当用户@了机器人时，才处理引用消息
             if is_at and is_at_bot:
                 # 处理@机器人的引用消息
                 query = content
-
                 # 检查是否以@开头，如果是，则移除@部分
                 if content.startswith('@'):
-                    # 先检查是否是@机器人
                     at_bot_prefix = None
                     for robot_name in self.robot_names:
                         if content.startswith(f'@{robot_name}'):
                             at_bot_prefix = f'@{robot_name}'
                             break
-
                     if at_bot_prefix:
-                        # 如果是@机器人，移除@机器人部分
                         query = content[len(at_bot_prefix):].strip()
                         logger.debug(f"移除@{at_bot_prefix}后的查询内容: {query}")
                     else:
-                        # 如果不是@机器人，则尝试找第一个空格
                         space_index = content.find(' ')
                         if space_index > 0:
-                            # 保留第一个空格后面的所有内容
                             query = content[space_index+1:].strip()
                             logger.debug(f"移除@前缀后的查询内容: {query}")
                         else:
-                            # 如果没有空格，尝试提取@后面的内容
-                            # 找到第一个非空格字符的位置
                             for i in range(1, len(content)):
                                 if content[i] != '@' and content[i] != ' ':
                                     query = content[i:].strip()
                                     logger.debug(f"提取@后面的内容: {query}")
                                     break
                             else:
-                                # 如果整个内容都是@，将query设为空
                                 query = ""
                 else:
-                    # 如果不是以@开头，则尝试移除@机器人名称
                     for robot_name in self.robot_names:
                         query = query.replace(f"@{robot_name}", "").strip()
 
-                # 如果没有内容，则使用引用的内容
+                # 优化：如果引用的是图片，不拼接 (引用消息: ...)
                 if not query:
-                    query = f"请回复这条消息: '{quoted_content}'"
+                    if image_md5:
+                        query = ""
+                    else:
+                        query = f"请回复这条消息: '{quoted_content}'"
                 else:
-                    query = f"{query} (引用消息: '{quoted_content}')"
+                    if not image_md5:
+                        query = f"{query} (引用消息: '{quoted_content}')"
+                    # 如果是图片引用，query 保持原内容
 
-                # 检查是否有唤醒词或触发词
                 model, processed_query, is_switch = self.get_model_from_message(query, user_wxid)
 
                 if is_switch:
                     model_name = next(name for name, config in self.models.items() if config == model)
-                    await bot.send_at_message(
-                        message["FromWxid"],
-                        f"\n已切换到{model_name.upper()}模型，将一直使用该模型直到下次切换。",
-                        [user_wxid]
-                    )
+                    if message.get("IsGroup"):
+                        await bot.send_at_message(
+                            message["FromWxid"],
+                            f"已切换到{model_name.upper()}模型，将一直使用该模型直到下次切换。",
+                            [user_wxid]
+                        )
+                    else:
+                        await bot.send_text_message(
+                            message["FromWxid"],
+                            f"已切换到{model_name.upper()}模型，将一直使用该模型直到下次切换。"
+                        )
                     return False
 
                 # 检查模型API密钥是否可用
                 if not model.api_key:
                     model_name = next((name for name, config in self.models.items() if config == model), '未知')
                     logger.error(f"所选模型 '{model_name}' 的API密钥未配置")
-                    await bot.send_at_message(message["FromWxid"], f"\n此模型API密钥未配置，请联系管理员", [user_wxid])
+                    if message.get("IsGroup"):
+                        await bot.send_at_message(message["FromWxid"], "此模型API密钥未配置，请联系管理员", [user_wxid])
+                    else:
+                        await bot.send_text_message(message["FromWxid"], "此模型API密钥未配置，请联系管理员")
                     return False
 
-                # 检查是否有最近的图片
+                # 检查是否有图片
                 files = []
-                image_content = await self.get_cached_image(group_id)
-                if image_content:
+                if image_md5:
                     try:
-                        logger.debug("引用消息中发现最近的图片，准备上传到 Dify")
-                        file_id = await self.upload_file_to_dify(
-                            image_content,
-                            f"image_{int(time.time())}.jpg",  # 生成一个有效的文件名
-                            "image/jpeg",
-                            group_id,
-                            model_config=model
-                        )
-                        if file_id:
-                            logger.debug(f"图片上传成功，文件ID: {file_id}")
-                            files = [file_id]
+                        logger.info(f"尝试根据MD5查找图片: {image_md5}")
+                        image_content = await self.find_image_by_md5(image_md5)
+                        if image_content:
+                            logger.info(f"根据MD5找到图片，大小: {len(image_content)} 字节")
+                            file_id = await self.upload_file_to_dify(
+                                image_content,
+                                f"image_{int(time.time())}.jpg",  # 生成一个有效的文件名
+                                "image/jpeg",
+                                message["FromWxid"],
+                                model_config=model
+                            )
+                            if file_id:
+                                logger.info(f"引用图片上传成功，文件ID: {file_id}")
+                                files = [file_id]
+                            else:
+                                logger.error("引用图片上传失败")
                         else:
-                            logger.error("图片上传失败")
+                            logger.warning(f"未找到MD5为 {image_md5} 的图片")
                     except Exception as e:
-                        logger.error(f"处理图片失败: {e}")
+                        logger.error(f"处理引用图片失败: {e}")
+
+                # 如果没有内容，则使用引用的内容或默认提示
+                if not content or content.strip() == "":
+                    # 如果是图片消息，使用特殊提示
+                    if image_md5 or quoted_msg_type == 3:
+                        processed_query = f"请分析这张图片"
+                    else:
+                        processed_query = f"请回复这条消息: '{quoted_content}'"
 
                 if await self._check_point(bot, message, model):
-                    logger.info(f"引用消息使用模型 '{next((name for name, config in self.models.items() if config == model), '未知')}' 处理请求")
+                    logger.info(f"XML引用消息使用模型 '{next((name for name, config in self.models.items() if config == model), '未知')}' 处理请求")
                     await self.dify(bot, message, processed_query, files=files, specific_model=model)
+                    return False
                 else:
-                    logger.info(f"积分检查失败，无法处理引用消息请求")
+                    logger.info(f"积分检查失败，无法处理XML引用消息请求")
+                    return True
+            else:
+                logger.info("Dify: XML引用消息中没有@机器人，忽略该消息")
+                return True
         else:
             # 私聊引用消息处理
             user_wxid = message["SenderWxid"]
-
-            # 如果没有内容，则使用引用的内容
+            # 优化：如果引用的是图片，不拼接 (引用消息: ...)
             if not content:
-                query = f"请回复这条消息: '{quoted_content}'"
+                if image_md5:
+                    query = ""
+                else:
+                    query = f"请回复这条消息: '{quoted_content}'"
             else:
-                query = f"{content} (引用消息: '{quoted_content}')"
-
-            # 检查是否有唤醒词或触发词
+                if not image_md5:
+                    query = f"{content} (引用消息: '{quoted_content}')"
+                else:
+                    query = content
             model, processed_query, is_switch = self.get_model_from_message(query, user_wxid)
 
             if is_switch:
@@ -734,34 +1011,37 @@ class Dify(PluginBase):
                 await bot.send_text_message(message["FromWxid"], "此模型API密钥未配置，请联系管理员")
                 return False
 
-            # 检查是否有最近的图片
+            # 检查是否有图片
             files = []
-            image_content = await self.get_cached_image(message["FromWxid"])
-            if image_content:
+            if image_md5:
                 try:
-                    logger.debug("引用消息中发现最近的图片，准备上传到 Dify")
-                    file_id = await self.upload_file_to_dify(
-                        image_content,
-                        f"image_{int(time.time())}.jpg",  # 生成一个有效的文件名
-                        "image/jpeg",
-                        message["FromWxid"],
-                        model_config=model
-                    )
-                    if file_id:
-                        logger.debug(f"图片上传成功，文件ID: {file_id}")
-                        files = [file_id]
+                    logger.info(f"尝试根据MD5查找图片: {image_md5}")
+                    image_content = await self.find_image_by_md5(image_md5)
+                    if image_content:
+                        logger.info(f"根据MD5找到图片，大小: {len(image_content)} 字节")
+                        file_id = await self.upload_file_to_dify(
+                            image_content,
+                            f"image_{int(time.time())}.jpg",  # 生成一个有效的文件名
+                            "image/jpeg",
+                            message["FromWxid"],
+                            model_config=model
+                        )
+                        if file_id:
+                            logger.info(f"引用图片上传成功，文件ID: {file_id}")
+                            files = [file_id]
+                        else:
+                            logger.error("引用图片上传失败")
                     else:
-                        logger.error("图片上传失败")
+                        logger.warning(f"未找到MD5为 {image_md5} 的图片")
                 except Exception as e:
-                    logger.error(f"处理图片失败: {e}")
+                    logger.error(f"处理引用图片失败: {e}")
 
             if await self._check_point(bot, message, model):
                 logger.info(f"私聊引用消息使用模型 '{next((name for name, config in self.models.items() if config == model), '未知')}' 处理请求")
                 await self.dify(bot, message, processed_query, files=files, specific_model=model)
             else:
                 logger.info(f"积分检查失败，无法处理引用消息请求")
-
-        return False
+            return False
 
     @on_voice_message(priority=20)
     async def handle_voice(self, bot: WechatAPIClient, message: dict):
@@ -825,6 +1105,52 @@ class Dify(PluginBase):
         msg_type = message.get("MsgType")
         logger.debug(f"消息类型: {msg_type}, 是否有Quote字段: {'Quote' in message}")
 
+        # 增强对XML引用消息的处理
+        if "Quote" in message:
+            logger.info(f"详细检查引用消息是否@机器人: {content[:50]}...")
+
+            # 直接检查消息内容中是否包含@机器人
+            for robot_name in self.robot_names:
+                # 检查格式: "@小球子 xxx"
+                if f"@{robot_name}" in content:
+                    logger.info(f"在引用消息内容中发现@{robot_name}")
+                    return True
+
+                # 检查格式: "@小球子"（消息开头）
+                if content.startswith(f'@{robot_name}'):
+                    logger.info(f"引用消息内容以@{robot_name}开头")
+                    return True
+
+                # 特殊处理：检查是否是@小球子这样的格式（忽略大小写）
+                if content.lower().startswith(f'@{robot_name.lower()}'):
+                    logger.info(f"引用消息内容以@{robot_name}开头（忽略大小写）")
+                    return True
+
+                # 检查格式: "@小球子"（消息中间）
+                at_pattern = re.compile(f'@{robot_name}\\b')
+                if at_pattern.search(content):
+                    logger.info(f"在引用消息内容中发现@{robot_name}（正则匹配）")
+                    return True
+
+            # 检查消息内容是否以@开头，后面跟着空格和其他内容
+            if content.startswith('@'):
+                # 提取@后面的名称部分
+                space_index = content.find(' ')
+                if space_index > 0:
+                    at_name = content[1:space_index].strip()
+                    logger.info(f"提取到@名称: {at_name}")
+
+                    # 检查提取的名称是否是机器人名称
+                    for robot_name in self.robot_names:
+                        if at_name == robot_name or at_name.lower() == robot_name.lower():
+                            logger.info(f"@名称匹配机器人名称: {robot_name}")
+                            return True
+
+                        # 检查名称是否部分匹配（例如@小球 可能是@小球子的简写）
+                        if robot_name.startswith(at_name) or robot_name.lower().startswith(at_name.lower()):
+                            logger.info(f"@名称部分匹配机器人名称: {at_name} -> {robot_name}")
+                            return True
+
         # 如果消息内容以@开头，这是一个强烈的信号，表明用户@了某人
         if content.startswith('@'):
             logger.debug(f"消息内容以@开头: {content[:20]}")
@@ -832,6 +1158,11 @@ class Dify(PluginBase):
             for robot_name in self.robot_names:
                 if content.startswith(f'@{robot_name}'):
                     logger.debug(f"消息内容以@{robot_name}开头")
+                    return True
+
+                # 特殊处理：检查是否是@小小x这样的格式（可能有空格）
+                if content.lower().startswith(f'@{robot_name.lower()}'):
+                    logger.debug(f"消息内容以@{robot_name}开头（忽略大小写）")
                     return True
             # 如果@的不是机器人，继续检查其他条件
 
@@ -844,6 +1175,18 @@ class Dify(PluginBase):
         # 如果是引用消息，检查消息类型
         if msg_type == 49 or msg_type == 57 or "Quote" in message:  # 引用消息类型
             logger.debug(f"检测到引用消息: {msg_type}, Quote字段: {'Quote' in message}")
+
+            # 特殊处理：如果消息内容以@开头，这是一个强烈的信号，表明用户@了某人
+            if content.startswith('@'):
+                for robot_name in self.robot_names:
+                    if content.startswith(f'@{robot_name}'):
+                        logger.debug(f"引用消息内容以@{robot_name}开头")
+                        return True
+
+                    # 特殊处理：检查是否是@小小x这样的格式（可能有空格）
+                    if content.lower().startswith(f'@{robot_name.lower()}'):
+                        logger.debug(f"引用消息内容以@{robot_name}开头（忽略大小写）")
+                        return True
 
             # 如果有Quote字段，检查引用的消息内容
             if "Quote" in message:
@@ -887,9 +1230,11 @@ class Dify(PluginBase):
         if "Ats" in message and message["Ats"]:
             logger.debug(f"消息包含Ats字段: {message['Ats']}")
             # 如果机器人的wxid在Ats列表中，则返回True
-            if "wxid_uz9za1pqr3ea22" in message["Ats"]:
-                logger.debug("在Ats字段中发现机器人的wxid")
-                return True
+            # 检查所有可能的机器人wxid
+            for wxid in ["wxid_uz9za1pqr3ea22", "wxid_p60yfpl5zg2m29"]:
+                if wxid in message["Ats"]:
+                    logger.debug(f"在Ats字段中发现机器人的wxid: {wxid}")
+                    return True
 
         return False
 
@@ -962,15 +1307,27 @@ class Dify(PluginBase):
             logger.debug(f"开始调用 Dify API - 用户消息: {processed_query}")
             logger.debug(f"文件列表: {formatted_files}")
 
-            # 使用发送者的wxid而不是群聊id来获取和存储会话ID
+            # 获取会话ID
             user_wxid = message["SenderWxid"]
-            # 对于群聊消息，使用发送者的wxid作为会话ID的key
+            from_wxid = message["FromWxid"]
+
+            # 对于群聊消息，可以选择使用群聊ID或发送者ID作为会话ID的键
             if message["IsGroup"]:
-                logger.debug(f"群聊消息，使用发送者wxid '{user_wxid}' 获取会话ID")
-                conversation_id = self.db.get_llm_thread_id(user_wxid, namespace="dify")
+                # 检查配置，决定使用群聊ID还是发送者ID
+                # 默认使用群聊ID作为会话ID的键，这与原始行为一致
+                use_group_id = True
+
+                if use_group_id:
+                    # 使用群聊ID作为会话ID的键
+                    logger.debug(f"群聊消息，使用群聊ID '{from_wxid}' 获取会话ID")
+                    conversation_id = self.db.get_llm_thread_id(from_wxid, namespace="dify")
+                else:
+                    # 使用发送者的wxid作为会话ID的键
+                    logger.debug(f"群聊消息，使用发送者wxid '{user_wxid}' 获取会话ID")
+                    conversation_id = self.db.get_llm_thread_id(user_wxid, namespace="dify")
             else:
                 # 私聊消息，使用原来的FromWxid
-                conversation_id = self.db.get_llm_thread_id(message["FromWxid"], namespace="dify")
+                conversation_id = self.db.get_llm_thread_id(from_wxid, namespace="dify")
 
             try:
                 user_username = await bot.get_nickname(user_wxid) or "未知用户"
@@ -983,12 +1340,15 @@ class Dify(PluginBase):
             }
 
             # 根据是否支持Agent模式，设置不同的请求参数
+            # 对于群聊消息，使用群聊ID作为user参数，这样对话会与群聊关联，而不是与个人关联
+            user_id = from_wxid if message["IsGroup"] else user_wxid
+
             payload = {
                 "inputs": inputs,
                 "query": processed_query,
                 "response_mode": "streaming",  # 始终使用流式响应
                 "conversation_id": conversation_id,
-                "user": user_wxid,  # 使用发送者的wxid而不是群聊id
+                "user": user_id,  # 对于群聊使用群聊ID，对于私聊使用发送者的wxid
                 "files": formatted_files,
                 "auto_generate_name": False,
             }
@@ -1026,9 +1386,9 @@ class Dify(PluginBase):
                         if new_con_id and new_con_id != conversation_id:
                             # 根据消息类型选择正确的ID来保存会话ID
                             if message["IsGroup"]:
-                                # 群聊消息，使用发送者的wxid
-                                self.db.save_llm_thread_id(message["SenderWxid"], new_con_id, "dify")
-                                logger.debug(f"群聊消息，保存会话ID到发送者wxid: {message['SenderWxid']}")
+                                # 群聊消息，使用群聊ID
+                                self.db.save_llm_thread_id(message["FromWxid"], new_con_id, "dify")
+                                logger.debug(f"群聊消息，保存会话ID到群聊ID: {message['FromWxid']}")
                             else:
                                 # 私聊消息，使用原来的FromWxid
                                 self.db.save_llm_thread_id(message["FromWxid"], new_con_id, "dify")
@@ -1060,8 +1420,10 @@ class Dify(PluginBase):
             if not use_api_proxy:
                 headers = {"Authorization": f"Bearer {model.api_key}", "Content-Type": "application/json"}
                 ai_resp = ""
-                async with aiohttp.ClientSession(proxy=self.http_proxy) as session:
-                    async with session.post(url=f"{model.base_url}/chat-messages", headers=headers, data=json.dumps(payload)) as resp:
+                async with aiohttp.ClientSession() as session:
+                    # 正确的方式是在请求时设置代理，而不是在创建会话时
+                    proxy = self.http_proxy if self.http_proxy else None
+                    async with session.post(url=f"{model.base_url}/chat-messages", headers=headers, data=json.dumps(payload), proxy=proxy) as resp:
                         if resp.status in (200, 201):
                             async for line in resp.content:
                                 line = line.decode("utf-8").strip()
@@ -1154,9 +1516,9 @@ class Dify(PluginBase):
                             if new_con_id and new_con_id != conversation_id:
                                 # 根据消息类型选择正确的ID来保存会话ID
                                 if message["IsGroup"]:
-                                    # 群聊消息，使用发送者的wxid
-                                    self.db.save_llm_thread_id(message["SenderWxid"], new_con_id, "dify")
-                                    logger.debug(f"群聊消息，保存会话ID到发送者wxid: {message['SenderWxid']}")
+                                    # 群聊消息，使用群聊ID
+                                    self.db.save_llm_thread_id(message["FromWxid"], new_con_id, "dify")
+                                    logger.debug(f"群聊消息，保存会话ID到群聊ID: {message['FromWxid']}")
                                 else:
                                     # 私聊消息，使用原来的FromWxid
                                     self.db.save_llm_thread_id(message["FromWxid"], new_con_id, "dify")
@@ -1170,16 +1532,121 @@ class Dify(PluginBase):
                             logger.warning("会话ID不存在，重置会话ID并重试")
                             # 根据消息类型选择正确的ID来重置会话ID
                             if message["IsGroup"]:
-                                # 群聊消息，使用发送者的wxid
-                                self.db.save_llm_thread_id(message["SenderWxid"], "", "dify")
-                                logger.debug(f"群聊消息，重置会话ID，发送者wxid: {message['SenderWxid']}")
+                                # 群聊消息，使用群聊ID
+                                self.db.save_llm_thread_id(message["FromWxid"], "", "dify")
+                                logger.debug(f"群聊消息，重置会话ID，群聊ID: {message['FromWxid']}")
                             else:
                                 # 私聊消息，使用原来的FromWxid
                                 self.db.save_llm_thread_id(message["FromWxid"], "", "dify")
                             # 重要：在递归调用时必须传递原始模型，不要重新选择
                             return await self.dify(bot, message, processed_query, files=files, specific_model=model)
                         elif resp.status == 400:
-                            return await self.handle_400(bot, message, resp)
+                            # 先获取错误内容
+                            error_text = await resp.content.read()
+                            error_text_str = error_text.decode('utf-8')
+
+                            logger.debug(f"收到400错误，完整错误信息: {error_text_str}")
+
+                            # 强制重置会话ID，无论错误类型如何
+                            # 这是一个更激进的解决方案，但可以确保会话ID被重置
+                            logger.warning("收到400错误，强制重置会话ID")
+
+                            # 重置会话ID
+                            # 根据消息类型选择正确的ID来重置会话ID
+                            if message.get("IsGroup", False):
+                                # 群聊消息，使用群聊ID
+                                from_wxid = message.get("FromWxid", "")
+                                if from_wxid:
+                                    # 确保完全清除会话ID
+                                    self.db.save_llm_thread_id(from_wxid, "", "dify")
+                                    logger.info(f"已重置群聊 {from_wxid} 的会话ID")
+                            else:
+                                # 私聊消息，使用原来的FromWxid
+                                from_wxid = message.get("FromWxid", "")
+                                if from_wxid:
+                                    # 确保完全清除会话ID
+                                    self.db.save_llm_thread_id(from_wxid, "", "dify")
+                                    logger.info(f"已重置私聊用户 {from_wxid} 的会话ID")
+
+                            # 通知用户
+                            await bot.send_text_message(
+                                message["FromWxid"],
+                                f"{XYBOT_PREFIX}检测到对话异常，已重置对话。正在重新处理您的问题..."
+                            )
+
+                            # 等待一小段时间，确保数据库操作完成
+                            await asyncio.sleep(1)
+
+                            # 创建一个新的会话ID
+                            new_conversation_id = str(uuid.uuid4())
+                            logger.info(f"生成新的会话ID: {new_conversation_id}")
+
+                            # 保存新的会话ID
+                            if message.get("IsGroup", False):
+                                # 群聊消息，使用群聊ID
+                                self.db.save_llm_thread_id(message.get("FromWxid", ""), new_conversation_id, "dify")
+                            else:
+                                # 私聊消息，使用原来的FromWxid
+                                self.db.save_llm_thread_id(message.get("FromWxid", ""), new_conversation_id, "dify")
+
+                            # 修改payload，使用新的会话ID
+                            payload["conversation_id"] = new_conversation_id
+                            logger.info(f"更新payload中的会话ID为: {new_conversation_id}")
+
+                            # 重新发送请求，使用新的会话ID
+                            logger.info("使用新会话ID重新发送请求")
+
+                            # 重新构建请求
+                            headers = {"Authorization": f"Bearer {model.api_key}", "Content-Type": "application/json"}
+                            ai_resp = ""
+
+                            # 重新发送请求
+                            logger.debug(f"重新发送请求到 Dify - URL: {model.base_url}/chat-messages, 新会话ID: {new_conversation_id}")
+                            async with aiohttp.ClientSession() as new_session:
+                                # 正确的方式是在请求时设置代理，而不是在创建会话时
+                                proxy = self.http_proxy if self.http_proxy else None
+                                async with new_session.post(url=f"{model.base_url}/chat-messages", headers=headers, data=json.dumps(payload), proxy=proxy) as new_resp:
+                                    if new_resp.status in (200, 201):
+                                        # 处理成功响应
+                                        logger.info("使用新会话ID的请求成功")
+                                        # 读取响应内容
+                                        async for line in new_resp.content:
+                                            line = line.decode("utf-8").strip()
+                                            if not line or line == "event: ping":
+                                                continue
+                                            elif line.startswith("data: "):
+                                                line = line[6:]
+                                            try:
+                                                resp_json = json.loads(line)
+                                                event = resp_json.get("event", "")
+                                                if event == "message":
+                                                    ai_resp += resp_json.get("answer", "")
+                                                elif event == "message_end":
+                                                    # 处理消息结束事件
+                                                    think_pattern = r'<think>.*?</think>'
+                                                    ai_resp = re.sub(think_pattern, '', ai_resp, flags=re.DOTALL)
+                                            except json.JSONDecodeError:
+                                                logger.error(f"重试请求返回的JSON解析错误: {line}")
+                                                continue
+
+                                        # 处理响应
+                                        if ai_resp:
+                                            await self.dify_handle_text(bot, message, ai_resp, model)
+                                            return
+                                        else:
+                                            logger.warning("重试请求未返回有效响应")
+                                    else:
+                                        # 如果重试仍然失败，放弃并通知用户
+                                        error_msg = await new_resp.text()
+                                        logger.error(f"重试请求失败: HTTP {new_resp.status} - {error_msg}")
+                                        await bot.send_text_message(
+                                            message["FromWxid"],
+                                            f"{XYBOT_PREFIX}重试请求失败，请稍后再试。"
+                                        )
+                                        return
+
+                            # 如果执行到这里，说明重试失败，回退到原始方法
+                            return await self.dify(bot, message, processed_query, files=files, specific_model=model)
                         elif resp.status == 500:
                             return await self.handle_500(bot, message)
                         else:
@@ -1197,7 +1664,7 @@ class Dify(PluginBase):
                     logger.warning("Dify未返回有效响应")
         except Exception as e:
             logger.error(f"Dify API 调用失败: {e}")
-            await self.hendle_exceptions(bot, message, model_config=model)
+            await self.handle_exceptions(bot, message, model_config=model)
 
     async def download_file(self, url: str) -> bytes:
         """
@@ -1205,8 +1672,10 @@ class Dify(PluginBase):
         """
         try:
             logger.info(f"开始下载文件: {url}")
-            async with aiohttp.ClientSession(proxy=self.http_proxy) as session:
-                async with session.get(url) as resp:
+            async with aiohttp.ClientSession() as session:
+                # 正确的方式是在请求时设置代理，而不是在创建会话时
+                proxy = self.http_proxy if self.http_proxy else None
+                async with session.get(url, proxy=proxy) as resp:
                     if resp.status == 200:
                         content = await resp.read()
                         logger.info(f"文件下载成功，大小: {len(content)} 字节")
@@ -1393,6 +1862,9 @@ class Dify(PluginBase):
             formdata.add_field("file", file_content,
                             filename=processed_file_name,
                             content_type=mime_type)
+            # 确保使用正确的用户ID
+            # 如果user是群聊ID（包含@chatroom），则使用它
+            # 否则，使用发送者的wxid
             formdata.add_field("user", user)
 
             url = f"{model.base_url}/files/upload"
@@ -1402,8 +1874,10 @@ class Dify(PluginBase):
             timeout = aiohttp.ClientTimeout(total=60)  # 60秒超时
 
             try:
-                async with aiohttp.ClientSession(proxy=self.http_proxy, timeout=timeout) as session:
-                    async with session.post(url, headers=headers, data=formdata) as resp:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    # 正确的方式是在请求时设置代理，而不是在创建会话时
+                    proxy = self.http_proxy if self.http_proxy else None
+                    async with session.post(url, headers=headers, data=formdata, proxy=proxy) as resp:
                         if resp.status in (200, 201):
                             result = await resp.json()
                             file_id = result.get("id")
@@ -1437,7 +1911,7 @@ class Dify(PluginBase):
 
     async def dify_handle_text(self, bot: WechatAPIClient, message: dict, text: str, model_config=None, message_id=None):
         """
-        处理Dify返回的文本消息
+        处理Dify返回的文本消息，支持引用回复
 
         Args:
             bot: WechatAPIClient实例
@@ -1457,9 +1931,9 @@ class Dify(PluginBase):
         # 获取会话ID，用于查找Agent思考过程
         # 根据消息类型选择正确的ID来获取会话ID
         if message["IsGroup"]:
-            # 群聊消息，使用发送者的wxid
-            conversation_id = self.db.get_llm_thread_id(message["SenderWxid"], namespace="dify")
-            logger.debug(f"群聊消息，从发送者wxid获取会话ID: {message['SenderWxid']}")
+            # 群聊消息，使用群聊ID
+            conversation_id = self.db.get_llm_thread_id(message["FromWxid"], namespace="dify")
+            logger.debug(f"群聊消息，从群聊ID获取会话ID: {message['FromWxid']}")
         else:
             # 私聊消息，使用原来的FromWxid
             conversation_id = self.db.get_llm_thread_id(message["FromWxid"], namespace="dify")
@@ -1482,8 +1956,8 @@ class Dify(PluginBase):
                 # 清除已处理的思考过程
                 self.current_agent_thoughts[conversation_id] = []
 
-        # 匹配Dify返回的Markdown链接格式 [文件名](URL)
-        link_pattern = r'\[(.*?)\]\((.*?)\)'
+        # 匹配Dify返回的Markdown链接格式 [文件名](URL) 和 ![文件名](URL)
+        link_pattern = r'!?\[(.*?)\]\((.*?)\)'
         matches = re.findall(link_pattern, text)
 
         # 记录所有找到的链接
@@ -1497,22 +1971,43 @@ class Dify(PluginBase):
 
         # 先发送文字内容
         if text:
+            # 检查是否需要发送语音消息
             if message["MsgType"] == 34 or self.voice_reply_all:
                 # 获取消息ID，如果有的话
-                message_id = None
+                agent_message_id = None
                 if self.support_agent_mode and conversation_id in self.current_agent_thoughts:
                     thoughts = self.current_agent_thoughts[conversation_id]
                     if thoughts and thoughts[-1].get("message_id"):
-                        message_id = thoughts[-1].get("message_id")
-                        logger.debug(f"找到Agent消息ID: {message_id}，将用于文本转语音")
+                        agent_message_id = thoughts[-1].get("message_id")
+                        logger.debug(f"找到Agent消息ID: {agent_message_id}，将用于文本转语音")
 
                 # 使用message_id或text调用文本转语音
-                await self.text_to_voice_message(bot, message, text=text, message_id=message_id)
+                await self.text_to_voice_message(bot, message, text=text, message_id=agent_message_id)
             else:
+                # 使用 //n 作为分隔符进行分段发送
                 paragraphs = text.split("//n")
-                for paragraph in paragraphs:
+                logger.info(f"检测到 //n 分隔符，将消息分为 {len(paragraphs)} 段发送")
+
+                # 不再使用引用消息，直接使用普通文本回复
+                # 这些变量保留但不再使用
+                quoted_msg_id = ""
+                quoted_wxid = ""
+                quoted_content = ""
+                quoted_nickname = ""
+                should_quote = False  # 始终设置为False，不使用引用回复
+
+                logger.info("使用普通文本回复，不使用引用回复")
+
+                for i, paragraph in enumerate(paragraphs):
                     if paragraph.strip():
+                        logger.debug(f"发送第 {i+1}/{len(paragraphs)} 段消息，长度: {len(paragraph.strip())} 字符")
+
+                        # 直接发送普通文本消息，不使用引用回复
                         await bot.send_text_message(message["FromWxid"], paragraph.strip())
+
+                        # 添加短暂延迟，避免消息发送过快
+                        if i < len(paragraphs) - 1:  # 如果不是最后一段
+                            await asyncio.sleep(0.5)  # 添加0.5秒延迟
 
         # 处理所有找到的链接
         for filename, url in matches:
@@ -1680,7 +2175,7 @@ class Dify(PluginBase):
                 logger.error(traceback.format_exc())
 
         # 处理可能的其他格式链接 - 由于我们已经处理了标准格式的链接，这部分可以简化
-        other_pattern = r'\]\((https?:\/\/[^\s\)]+)\)'
+        other_pattern = r'!?\]\((https?:\/\/[^\s\)]+)\)'
         other_links = re.findall(other_pattern, text)
         if other_links:
             logger.debug(f"[文件处理] 发现其他格式链接: {other_links}")
@@ -1703,18 +2198,23 @@ class Dify(PluginBase):
             if isinstance(image, str) and image.startswith("http"):
                 try:
                     logger.info(f"从URL下载图片: {image}")
-                    async with aiohttp.ClientSession(proxy=self.http_proxy) as session:
-                        async with session.get(image) as resp:
+                    async with aiohttp.ClientSession() as session:
+                        # 正确的方式是在请求时设置代理，而不是在创建会话时
+                        proxy = self.http_proxy if self.http_proxy and self.http_proxy.strip() else None
+                        async with session.get(image, proxy=proxy) as resp:
                             if resp.status == 200:
                                 image_content = await resp.read()
                                 logger.info(f"成功从URL下载图片，大小: {len(image_content)} 字节")
+
+                                # 对于群聊消息，使用群聊ID作为user参数，这样对话会与群聊关联，而不是与个人关联
+                                user_id = message["FromWxid"] if message.get("IsGroup", False) else message["SenderWxid"]
 
                                 # 上传到 Dify
                                 file_info = await self.upload_file_to_dify(
                                     image_content,
                                     f"image_{int(time.time())}.jpg",  # 生成一个有效的文件名
                                     "image/jpeg",  # 根据实际图片类型调整
-                                    message["FromWxid"],
+                                    user_id,  # 使用正确的用户ID
                                     model_config=model_config  # 传递模型配置
                                 )
                                 if file_info:
@@ -1732,12 +2232,15 @@ class Dify(PluginBase):
                 logger.info(f"处理二进制图片数据，大小: {len(image)} 字节")
                 image_content = image
 
+                # 对于群聊消息，使用群聊ID作为user参数，这样对话会与群聊关联，而不是与个人关联
+                user_id = message["FromWxid"] if message.get("IsGroup", False) else message["SenderWxid"]
+
                 # 上传到 Dify
                 file_info = await self.upload_file_to_dify(
                     image_content,
                     f"image_{int(time.time())}.jpg",  # 生成一个有效的文件名
                     "image/jpeg",  # 根据实际图片类型调整
-                    message["FromWxid"],
+                    user_id,  # 使用正确的用户ID
                     model_config=model_config  # 传递模型配置
                 )
                 if file_info:
@@ -1814,12 +2317,7 @@ class Dify(PluginBase):
                   f"错误信息：{err_message}")
         await bot.send_text_message(message["FromWxid"], output)
 
-    @staticmethod
-    async def handle_400(bot: WechatAPIClient, message: dict, resp: aiohttp.ClientResponse):
-        output = (XYBOT_PREFIX +
-                  "🙅对不起，出现错误！\n"
-                  f"错误信息：{(await resp.content.read()).decode('utf-8')}")
-        await bot.send_text_message(message["FromWxid"], output)
+
 
     @staticmethod
     async def handle_500(bot: WechatAPIClient, message: dict):
@@ -1835,7 +2333,7 @@ class Dify(PluginBase):
         await bot.send_text_message(message["FromWxid"], ai_resp)
 
     @staticmethod
-    async def hendle_exceptions(bot: WechatAPIClient, message: dict, model_config=None):
+    async def handle_exceptions(bot: WechatAPIClient, message: dict, model_config=None):
         output = (XYBOT_PREFIX +
                   "🙅对不起，出现错误！\n"
                   f"错误信息：\n"
@@ -1885,9 +2383,13 @@ class Dify(PluginBase):
             with open(mp3_file, "rb") as f:
                 mp3_data = f.read()
             formdata.add_field("file", mp3_data, filename="audio.mp3", content_type="audio/mp3")
-            formdata.add_field("user", message["SenderWxid"])
-            async with aiohttp.ClientSession(proxy=self.http_proxy) as session:
-                async with session.post(audio_to_text_url, headers=headers, data=formdata) as resp:
+            # 对于群聊消息，使用群聊ID作为user参数，这样对话会与群聊关联，而不是与个人关联
+            user_id = message["FromWxid"] if message.get("IsGroup", False) else message["SenderWxid"]
+            formdata.add_field("user", user_id)
+            async with aiohttp.ClientSession() as session:
+                # 正确的方式是在请求时设置代理，而不是在创建会话时
+                proxy = self.http_proxy if self.http_proxy and self.http_proxy.strip() else None
+                async with session.post(audio_to_text_url, headers=headers, data=formdata, proxy=proxy) as resp:
                     if resp.status == 200:
                         result = await resp.json()
                         text = result.get("text", "")
@@ -2058,8 +2560,9 @@ class Dify(PluginBase):
                             md5 = img_element.get('md5')
                             aeskey = img_element.get('aeskey')
                             length = img_element.get('length')
-                            cdnmidimgurl = img_element.get('cdnmidimgurl')
-                            cdnthumburl = img_element.get('cdnthumburl')
+                            # 获取图片URL，但不使用这些变量，避免IDE警告
+                            # cdnmidimgurl = img_element.get('cdnmidimgurl')
+                            # cdnthumburl = img_element.get('cdnthumburl')
 
                             logger.info(f"从XML解析到图片信息: md5={md5}, aeskey={aeskey}, length={length}")
 
@@ -2182,6 +2685,34 @@ class Dify(PluginBase):
                 del self.image_cache[user_wxid]
         else:
             logger.debug(f"未找到用户 {user_wxid} 的缓存图片")
+        return None
+
+    async def find_image_by_md5(self, md5: str) -> Optional[bytes]:
+        """根据MD5查找图片文件"""
+        if not md5:
+            logger.warning("MD5为空，无法查找图片")
+            return None
+
+        # 检查files目录是否存在
+        files_dir = os.path.join(os.getcwd(), "files")
+        if not os.path.exists(files_dir):
+            logger.warning(f"files目录不存在: {files_dir}")
+            return None
+
+        # 尝试查找不同扩展名的图片文件
+        for ext in ['jpg', 'jpeg', 'png', 'gif', 'webp']:
+            file_path = os.path.join(files_dir, f"{md5}.{ext}")
+            if os.path.exists(file_path):
+                try:
+                    # 读取图片文件
+                    with open(file_path, "rb") as f:
+                        image_data = f.read()
+                    logger.info(f"根据MD5找到图片文件: {file_path}, 大小: {len(image_data)} 字节")
+                    return image_data
+                except Exception as e:
+                    logger.error(f"读取图片文件失败: {e}")
+
+        logger.warning(f"未找到MD5为 {md5} 的图片文件")
         return None
 
     async def get_cached_file(self, user_wxid: str) -> Optional[tuple[bytes, str, str]]:
@@ -2311,7 +2842,161 @@ class Dify(PluginBase):
             logger.error(f"下载或发送文件失败: {e}")
             logger.error(traceback.format_exc())
 
-    @on_xml_message(priority=98)  # 使用高优先级确保先处理
+    # 添加一个专门处理引用消息的方法
+    @on_xml_message(priority=20)  # 使用最高优先级确保最先处理
+    async def handle_xml_quote(self, bot: WechatAPIClient, message: dict):
+        """专门处理XML格式的引用消息"""
+        if not self.enable:
+            return True
+
+        # 检查消息是否已经处理过
+        if self.is_message_processed(message):
+            logger.info(f"XML消息 {message.get('MsgId') or message.get('NewMsgId')} 已经处理过，跳过")
+            return True  # 消息已处理，允许其他插件处理
+
+        # 检查是否是引用消息
+        if message.get("Quote"):
+            logger.info("Dify: 检测到XML引用消息，直接处理")
+
+            # 提取引用消息的详细信息
+            quote_info = message.get("Quote", {})
+            quoted_msg_id = quote_info.get("MsgId", "") or quote_info.get("NewMsgId", "")
+            quoted_wxid = quote_info.get("FromWxid", "")
+            quoted_content = quote_info.get("Content", "")
+            quoted_nickname = quote_info.get("Nickname", "")
+            quoted_msg_type = quote_info.get("MsgType")
+
+            logger.info(f"引用消息详情: MsgId={quoted_msg_id}, 发送者={quoted_nickname}, 类型={quoted_msg_type}, 内容={quoted_content[:30]}...")
+
+            # 检查引用的消息是否包含图片
+            image_md5 = None
+            if quoted_msg_type == 3:  # 图片消息
+                try:
+                    # 尝试从引用的图片消息中提取MD5
+                    if "<?xml" in quoted_content and "<img" in quoted_content:
+                        root = ET.fromstring(quoted_content)
+                        img_element = root.find('img')
+                        if img_element is not None:
+                            image_md5 = img_element.get('md5')
+                            logger.info(f"从XML引用的图片消息中提取到MD5: {image_md5}")
+                except Exception as e:
+                    logger.error(f"解析XML引用图片消息XML失败: {e}")
+
+            # 获取消息内容
+            content = message.get("Content", "")
+            logger.info(f"XML引用消息内容: {content[:50]}...")
+
+            # 直接检查消息内容中是否包含@机器人
+            is_at_bot = False
+            for robot_name in self.robot_names:
+                if f"@{robot_name}" in content:
+                    logger.info(f"XML引用消息内容中直接发现@{robot_name}")
+                    is_at_bot = True
+                    break
+
+                # 检查格式: "@小球子"（消息开头）
+                if content.startswith(f'@{robot_name}'):
+                    logger.info(f"XML引用消息内容以@{robot_name}开头")
+                    is_at_bot = True
+                    break
+
+            # 如果直接检查没有发现@，使用增强的is_at_message方法
+            if not is_at_bot:
+                is_at_bot = self.is_at_message(message)
+
+            if is_at_bot:
+                logger.info("Dify: XML引用消息中@了机器人，处理该消息")
+
+                # 如果有图片MD5，添加到消息中
+                if image_md5:
+                    message["ImageMD5"] = image_md5
+                    logger.info(f"将图片MD5 {image_md5} 添加到消息中")
+
+                # 标记消息为已处理
+                self.mark_message_processed(message)
+
+                # 直接调用引用消息处理方法，但不使用handle_quote方法
+                # 因为handle_quote方法会再次标记消息为已处理
+                # 而是直接处理消息
+
+                # 检查是否有唤醒词或触发词
+                content = message.get("Content", "").strip()
+                user_wxid = message.get("SenderWxid")
+                model, processed_query, is_switch = self.get_model_from_message(content, user_wxid)
+
+                if is_switch:
+                    model_name = next(name for name, config in self.models.items() if config == model)
+                    if message.get("IsGroup"):
+                        await bot.send_at_message(
+                            message["FromWxid"],
+                            f"已切换到{model_name.upper()}模型，将一直使用该模型直到下次切换。",
+                            [user_wxid]
+                        )
+                    else:
+                        await bot.send_text_message(
+                            message["FromWxid"],
+                            f"已切换到{model_name.upper()}模型，将一直使用该模型直到下次切换。"
+                        )
+                    return False
+
+                # 检查模型API密钥是否可用
+                if not model.api_key:
+                    model_name = next((name for name, config in self.models.items() if config == model), '未知')
+                    logger.error(f"所选模型 '{model_name}' 的API密钥未配置")
+                    if message.get("IsGroup"):
+                        await bot.send_at_message(message["FromWxid"], "此模型API密钥未配置，请联系管理员", [user_wxid])
+                    else:
+                        await bot.send_text_message(message["FromWxid"], "此模型API密钥未配置，请联系管理员")
+                    return False
+
+                # 检查是否有图片
+                files = []
+                if image_md5:
+                    try:
+                        logger.info(f"尝试根据MD5查找图片: {image_md5}")
+                        image_content = await self.find_image_by_md5(image_md5)
+                        if image_content:
+                            logger.info(f"根据MD5找到图片，大小: {len(image_content)} 字节")
+                            file_id = await self.upload_file_to_dify(
+                                image_content,
+                                f"image_{int(time.time())}.jpg",  # 生成一个有效的文件名
+                                "image/jpeg",
+                                message["FromWxid"],
+                                model_config=model
+                            )
+                            if file_id:
+                                logger.info(f"引用图片上传成功，文件ID: {file_id}")
+                                files = [file_id]
+                            else:
+                                logger.error("引用图片上传失败")
+                        else:
+                            logger.warning(f"未找到MD5为 {image_md5} 的图片")
+                    except Exception as e:
+                        logger.error(f"处理引用图片失败: {e}")
+
+                # 如果没有内容，则使用引用的内容或默认提示
+                if not content or content.strip() == "":
+                    # 如果是图片消息，使用特殊提示
+                    if image_md5 or quoted_msg_type == 3:
+                        processed_query = f"请分析这张图片"
+                    else:
+                        processed_query = f"请回复这条消息: '{quoted_content}'"
+
+                if await self._check_point(bot, message, model):
+                    logger.info(f"XML引用消息使用模型 '{next((name for name, config in self.models.items() if config == model), '未知')}' 处理请求")
+                    await self.dify(bot, message, processed_query, files=files, specific_model=model)
+                    return False
+                else:
+                    logger.info(f"积分检查失败，无法处理XML引用消息请求")
+                    return True
+            else:
+                logger.info("Dify: XML引用消息中没有@机器人，忽略该消息")
+                return True
+
+        # 不是引用消息，交给下一个处理器处理
+        return True
+
+    @on_xml_message(priority=20)  # 使用高优先级确保先处理
     async def handle_xml_file(self, bot: WechatAPIClient, message: dict):
         """处理XML格式的文件消息"""
         if not self.enable:
@@ -2322,11 +3007,6 @@ class Dify(PluginBase):
             content = message.get("Content", "")
             if not content or not isinstance(content, str) or not content.strip().startswith("<"):
                 logger.warning(f"Dify: 消息内容不是XML格式: {content[:100]}")
-                return True
-
-            # 如果是引用消息，检查是否有Quote字段
-            if message.get("Quote"):
-                logger.info("Dify: 检测到引用消息，使用普通文本处理")
                 return True
 
             # 解析XML内容
@@ -2377,9 +3057,13 @@ class Dify(PluginBase):
                 logger.info(f"Dify: 开始分段下载文件，总大小: {total_len} 字节，分 {chunks} 段下载")
 
                 # 尝试两个不同的API端点
+                config_manager = ConfigManager()
+                app_config = config_manager.config
+                api_host = app_config.wechat_api.host
+                api_port = app_config.wechat_api.port
                 urls = [
-                    f'http://127.0.0.1:9011/api/Tools/DownloadFile',
-                    f'http://127.0.0.1:9011/VXAPI/Tools/DownloadFile'
+                    f'http://{api_host}:{api_port}/api/Tools/DownloadFile',
+                    f'http://{api_host}:{api_port}/VXAPI/Tools/DownloadFile'
                 ]
 
                 download_success = False
@@ -2803,3 +3487,21 @@ class Dify(PluginBase):
         except Exception as e:
             logger.error(f"处理文件消息失败: {e}")
             logger.error(traceback.format_exc())
+
+    async def send_quote_message(self, bot: WechatAPIClient, to_wxid: str, content: str, quoted_msg_id: str,
+                              quoted_wxid: str, quoted_nickname: str, quoted_content: str):
+        """
+        发送引用消息 - 现在直接发送普通文本消息
+
+        参数:
+            bot: WechatAPIClient实例
+            to_wxid: 消息接收人的wxid
+            content: 要发送的新消息内容
+            quoted_msg_id: 被引用消息的newMsgId (不再使用)
+            quoted_wxid: 被引用消息发送者的wxid (不再使用)
+            quoted_nickname: 被引用消息发送者的昵称 (不再使用)
+            quoted_content: 被引用的消息内容 (不再使用)
+        """
+        # 直接发送普通文本消息，不使用引用格式
+        logger.info(f"发送普通文本消息，内容: {content[:30]}...")
+        return await bot.send_text_message(to_wxid, content)

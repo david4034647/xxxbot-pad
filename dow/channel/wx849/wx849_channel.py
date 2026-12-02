@@ -30,6 +30,8 @@ import re
 import base64
 import subprocess
 import math
+from io import BytesIO
+from PIL import Image
 
 # 增大日志行长度限制，以便完整显示XML内容
 try:
@@ -235,6 +237,7 @@ class WX849Channel(ChatChannel):
 
                 # 创建消息对象
                 cmsg = WX849Message(msg, is_group)
+                logger.debug(f"------------ cmsg:{cmsg}")
 
                 # 注释掉从回调消息中获取发送者昵称的部分，改用API接口获取
                 # if "SenderNickName" in msg and msg["SenderNickName"]:
@@ -401,6 +404,7 @@ class WX849Channel(ChatChannel):
                         new_msg.at_list = []
 
                 # 使用新的消息对象替换原始消息对象
+                logger.debug(f"========= cmsg:{cmsg}  msg:{msg}")
                 cmsg = new_msg
 
                 # 创建一个新的线程来处理消息，确保每个消息都有完全独立的处理环境
@@ -763,7 +767,7 @@ class WX849Channel(ChatChannel):
 
             # 读取消息内容
             data = await request.json()
-            logger.debug(f"[WX849] 收到回调消息: {json.dumps(data, ensure_ascii=False)}")
+            logger.debug(f"[WX849] 收到回调消息: {json.dumps(data, ensure_ascii=True)} 原始data:{data}")
 
             # 处理消息
             await self._process_callback_message(data)
@@ -1116,6 +1120,7 @@ class WX849Channel(ChatChannel):
                         logger.debug(f"[WX849] 匹配到前缀: {prefix}")
                         match_prefix = prefix
                         # 去除前缀
+                        logger.debug(f"[WX849] 去除前缀前的内容: {cmsg.content}")
                         cmsg.content = cmsg.content[len(prefix):].strip()
                         logger.debug(f"[WX849] 去除前缀后的内容: {cmsg.content}")
                         break
@@ -1426,7 +1431,7 @@ class WX849Channel(ChatChannel):
                 else:
                     # 方法2: 尝试解析简单的格式 "wxid:消息内容"
                     split_content = cmsg.content.split(":", 1)
-                    if len(split_content) > 1 and split_content[0] and not split_content[0].startswith("<"):
+                    if len(split_content) > 1 and split_content[0] and not split_content[0].startswith("<") and not split_content[0].startswith("http"):
                         cmsg.sender_wxid = split_content[0]
                         cmsg.content = split_content[1]
                         sender_extracted = True
@@ -2629,14 +2634,14 @@ class WX849Channel(ChatChannel):
                 cmsg.sender_wxid = split_content[0]
                 cmsg.content = split_content[1]
             else:
-                # 处理没有换行的情况
+                # 处理没有换行的情况 david
                 split_content = cmsg.content.split(":", 1)
-                if len(split_content) > 1:
-                    cmsg.sender_wxid = split_content[0]
-                    cmsg.content = split_content[1]
-                else:
-                    cmsg.content = split_content[0]
-                    cmsg.sender_wxid = ""
+                #if len(split_content) > 1:
+                    #cmsg.sender_wxid = split_content[0]
+                    #cmsg.content = split_content[1]
+                #else:
+                    #cmsg.content = split_content[0]
+                    #cmsg.sender_wxid = ""
 
             # 设置actual_user_id和actual_user_nickname
             cmsg.actual_user_id = cmsg.sender_wxid
@@ -3718,10 +3723,12 @@ class WX849Channel(ChatChannel):
                     logger.warning(f"[WX849] 发送消息可能失败: 接收者: {receiver}, 结果: {result}")
 
             elif reply.type == ReplyType.IMAGE or reply.type == ReplyType.IMAGE_URL:
+                result = None
                 # 处理图片消息发送
                 image_path = reply.content
                 logger.debug(f"[WX849] 开始发送图片, {'URL' if reply.type == ReplyType.IMAGE_URL else '文件路径'}={image_path}")
                 try:
+                    tmp_path = os.path.join(get_appdata_dir(), f"tmp_img_{int(time.time())}.jpg")
                     # 如果是图片URL，先下载图片
                     if reply.type == ReplyType.IMAGE_URL:
                         # 使用aiohttp异步下载图片
@@ -3732,22 +3739,25 @@ class WX849Channel(ChatChannel):
                                     return
 
                                 # 创建临时文件保存图片
-                                tmp_path = os.path.join(get_appdata_dir(), f"tmp_img_{int(time.time())}.jpg")
                                 with open(tmp_path, 'wb') as f:
                                     f.write(await response.read())
-
                                 # 使用下载后的本地文件路径
                                 image_path = tmp_path
+                    if reply.type == ReplyType.IMAGE:
+                        image_io: BytesIO = image_path
+                        image_io.seek(0)  # 重置指针到起始位置
+                        # 保存为本地文件
+                        with open(tmp_path, "wb") as f:
+                            f.write(image_io.getvalue())  # 直接写入二进制数据
+                        image_path = tmp_path
 
                     # 发送图片文件，传递上下文对象 - 直接使用异步调用
                     result = await self._send_image(receiver, image_path, context)
-
                     # 如果是URL类型，删除临时文件
-                    if reply.type == ReplyType.IMAGE_URL:
-                        try:
-                            os.remove(tmp_path)
-                        except Exception as e:
-                            logger.debug(f"[WX849] 删除临时图片文件失败: {e}")
+                    try:
+                        os.remove(tmp_path)
+                    except Exception as e:
+                        logger.debug(f"[WX849] 删除临时图片文件失败: {e}")
 
                     if result:
                         logger.info(f"[WX849] 发送图片成功: 接收者: {receiver}")

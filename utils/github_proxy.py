@@ -43,7 +43,7 @@ def check_github_proxy(proxy_url: str) -> bool:
 
     try:
         # 构建测试URL - 使用一个小文件进行测试
-        test_url = f"{proxy_url}https://raw.githubusercontent.com/NanSsye/xxxbot-pad/main/version.json"
+        test_url = f"{proxy_url}https://raw.githubusercontent.com/stilleshan/dockerfiles/main/README.md"
 
         # 设置较短的超时时间
         response = requests.get(test_url, timeout=5)
