@@ -39,12 +39,22 @@ class Attachment:
     thumb_url: str = ""
 
 
-@dataclass
+@dataclass(frozen=True)
 class PreparedReply:
-    """Text plus zero or more attachments to deliver to the user."""
+    """Text plus zero or more attachments to deliver to the user.
+
+    Immutable.  The constructor accepts any iterable for ``attachments``
+    (including a list) and coerces it to a tuple so callers cannot mutate
+    the collection after construction.
+    """
 
     text: str
-    attachments: list[Attachment] = field(default_factory=list)
+    attachments: tuple[Attachment, ...] = ()
+
+    def __post_init__(self) -> None:
+        # Coerce list/iterable to tuple for immutability.
+        if not isinstance(self.attachments, tuple):
+            object.__setattr__(self, "attachments", tuple(self.attachments or ()))
 
 
 # ---------------------------------------------------------------------------

@@ -123,7 +123,7 @@ class ExtractReplyTests(unittest.TestCase):
         result = ChatResult(text="hello world")
         reply = extract_reply(result)
         self.assertEqual(reply.text, "hello world")
-        self.assertEqual(reply.attachments, [])
+        self.assertEqual(reply.attachments, ())
 
     def test_image_urls_included_even_with_empty_text(self):
         result = ChatResult(text="", image_urls=["https://x/img.png"])
@@ -178,7 +178,7 @@ class ExtractReplyTests(unittest.TestCase):
     def test_plain_url_stays_in_text(self):
         result = ChatResult(text="visit https://example.com/page for more")
         reply = extract_reply(result)
-        self.assertEqual(reply.attachments, [])
+        self.assertEqual(reply.attachments, ())
         self.assertIn("https://example.com/page", reply.text)
 
     def test_dedup_image_urls(self):
@@ -202,7 +202,7 @@ class ExtractReplyTests(unittest.TestCase):
     def test_unsafe_scheme_ignored(self):
         result = ChatResult(text="[x](javascript:alert(1)) ![y](file:///etc/passwd)")
         reply = extract_reply(result)
-        self.assertEqual(reply.attachments, [])
+        self.assertEqual(reply.attachments, ())
 
     def test_malformed_markdown_ignored(self):
         # Unclosed bracket / paren should not crash or produce attachments.
@@ -224,13 +224,53 @@ class ExtractReplyTests(unittest.TestCase):
         result = ChatResult(text="")
         reply = extract_reply(result)
         self.assertEqual(reply.text, "")
-        self.assertEqual(reply.attachments, [])
+        self.assertEqual(reply.attachments, ())
 
     def test_filename_sanitized(self):
         result = ChatResult(text="[x](https://x/" + "a" * 200 + ".pdf)")
         reply = extract_reply(result)
         self.assertEqual(reply.attachments[0].kind, "file")
         self.assertLessEqual(len(reply.attachments[0].name), 128)
+
+
+class ImmutabilityTests(unittest.TestCase):
+    def test_prepared_reply_is_frozen(self):
+        reply = PreparedReply(text="hi", attachments=[])
+        with self.assertRaises(Exception):
+            reply.text = "changed"  # type: ignore[misc]
+
+    def test_prepared_reply_attachments_field_is_frozen(self):
+        reply = PreparedReply(text="hi", attachments=[])
+        with self.assertRaises(Exception):
+            reply.attachments = ()  # type: ignore[misc]
+
+    def test_prepared_reply_attachments_collection_immutable(self):
+        reply = PreparedReply(
+            text="hi",
+            attachments=[Attachment(kind="image", url="https://x/a.png")],
+        )
+        # attachments must be an immutable sequence (tuple).
+        self.assertIsInstance(reply.attachments, tuple)
+        with self.assertRaises(Exception):
+            reply.attachments[0] = Attachment(kind="image", url="https://x/b.png")  # type: ignore[index]
+
+    def test_attachment_is_frozen(self):
+        att = Attachment(kind="image", url="https://x/a.png")
+        with self.assertRaises(Exception):
+            att.url = "https://x/b.png"  # type: ignore[misc]
+
+    def test_extract_reply_returns_immutable_attachments(self):
+        result = ChatResult(text="![a](https://x/a.png)")
+        reply = extract_reply(result)
+        self.assertIsInstance(reply.attachments, tuple)
+
+    def test_constructor_accepts_list_and_coerces_to_tuple(self):
+        reply = PreparedReply(
+            text="hi",
+            attachments=[Attachment(kind="image", url="https://x/a.png")],
+        )
+        self.assertIsInstance(reply.attachments, tuple)
+        self.assertEqual(len(reply.attachments), 1)
 
 
 # ---------------------------------------------------------------------------
