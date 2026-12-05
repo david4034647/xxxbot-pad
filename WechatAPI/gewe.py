@@ -376,25 +376,78 @@ class GeWeClient:
         return [{**member, "nickname": member.get("nickName", member.get("wxid", ""))}
                 for member in result["memberList"]]
 
-    async def consume(self, xybot):
-        while True:
-            with connect() as db:
-                row = db.execute("""
-                    SELECT inbox.id, payload FROM inbox LEFT JOIN failures USING (id)
-                    WHERE payload IS NOT NULL AND COALESCE(attempts, 0) < 3
-                    ORDER BY COALESCE(attempts, 0), inbox.id LIMIT 1
-                """).fetchone()
-            if not row:
-                await asyncio.sleep(0.5)
-                continue
+    async def consume(self, xybot, *, max_workers=8):
+        """Consume inbox messages with bounded concurrency.
+
+        Up to *max_workers* messages are processed concurrently so that a
+        slow message for one user/group does not block others.  Each task
+        independently retries/marks failures and clears payload only after
+        successful processing.  On cancellation, unacknowledged payloads
+        remain recoverable in the inbox.
+        """
+        in_flight: set[int] = set()
+        tasks: set[asyncio.Task] = set()
+
+        async def _process_one(row_id: int, payload: str):
+            """Process a single inbox row, then ack or mark failure."""
             try:
-                await xybot.process_message(json.loads(row[1]))
+                await xybot.process_message(json.loads(payload))
             except Exception:
                 with connect() as db:
-                    db.execute("INSERT INTO failures VALUES (?, 1) ON CONFLICT(id) DO UPDATE SET attempts=attempts+1", (row[0],))
-                logger.exception("Could not process GeWe callback {}", row[0])
-                await asyncio.sleep(3)
-                continue
-            with connect() as db:
-                db.execute("UPDATE inbox SET payload=NULL WHERE id=?", (row[0],))
-                db.execute("DELETE FROM failures WHERE id=?", (row[0],))
+                    db.execute(
+                        "INSERT INTO failures VALUES (?, 1) ON CONFLICT(id) DO UPDATE SET attempts=attempts+1",
+                        (row_id,),
+                    )
+                logger.exception("Could not process GeWe callback {}", row_id)
+            else:
+                with connect() as db:
+                    db.execute("UPDATE inbox SET payload=NULL WHERE id=?", (row_id,))
+                    db.execute("DELETE FROM failures WHERE id=?", (row_id,))
+            finally:
+                in_flight.discard(row_id)
+
+        try:
+            while True:
+                # Reap completed tasks.
+                done = {t for t in tasks if t.done()}
+                tasks -= done
+
+                # Fetch rows that are not already in-flight.
+                with connect() as db:
+                    placeholders = ",".join("?" for _ in in_flight) if in_flight else "''"
+                    rows = db.execute(
+                        f"""
+                        SELECT inbox.id, payload FROM inbox LEFT JOIN failures USING (id)
+                        WHERE payload IS NOT NULL AND COALESCE(attempts, 0) < 3
+                          AND inbox.id NOT IN ({placeholders})
+                        ORDER BY COALESCE(attempts, 0), inbox.id
+                        LIMIT ?
+                        """,
+                        (*in_flight, max_workers - len(tasks)),
+                    ).fetchall()
+
+                if not rows:
+                    if not tasks:
+                        await asyncio.sleep(0.5)
+                        continue
+                    # Wait for at least one task to finish before polling again.
+                    await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    continue
+
+                for row_id, payload in rows:
+                    if len(tasks) >= max_workers:
+                        break
+                    in_flight.add(row_id)
+                    task = asyncio.create_task(_process_one(row_id, payload))
+                    tasks.add(task)
+
+                # If we have a full worker pool, wait for at least one to finish.
+                if len(tasks) >= max_workers:
+                    await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            # Cancel all in-flight tasks and wait for cleanup.
+            for t in tasks:
+                t.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            raise

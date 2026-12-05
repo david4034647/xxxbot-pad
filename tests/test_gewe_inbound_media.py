@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import importlib.util
+import json
+import os
+import sqlite3
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -587,6 +591,183 @@ class XYBotGeWeDispatchTests(unittest.TestCase):
         asyncio.run(xybot.process_image_message(msg))
         bot.download_image_message.assert_called_once()
         self.EventManager.emit.assert_called_with("image_message", bot, msg)
+
+
+class ConcurrentConsumeTests(unittest.TestCase):
+    """Integration-level tests for GeWeClient.consume concurrency.
+
+    Different users/groups must not block behind a long-running message.
+    """
+
+    def setUp(self):
+        self._tmpdir = tempfile.mkdtemp()
+        self._db_path = os.path.join(self._tmpdir, "inbox.sqlite3")
+        # Initialize the database
+        db = sqlite3.connect(self._db_path)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY, event_key TEXT UNIQUE, payload TEXT)")
+        db.execute("CREATE TABLE IF NOT EXISTS failures (id INTEGER PRIMARY KEY, attempts INTEGER NOT NULL)")
+        db.commit()
+        db.close()
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _insert_message(self, event_key, payload_dict):
+        db = sqlite3.connect(self._db_path)
+        db.execute("INSERT INTO inbox(event_key, payload) VALUES (?, ?)",
+                   (event_key, json.dumps(payload_dict)))
+        db.commit()
+        db.close()
+
+    def _get_unacked(self):
+        db = sqlite3.connect(self._db_path)
+        rows = db.execute("SELECT id, event_key FROM inbox WHERE payload IS NOT NULL").fetchall()
+        db.close()
+        return rows
+
+    def _make_client_with_db(self):
+        """Create a GeWeClient whose connect() uses our temp DB."""
+        client = GeWeClient()
+        test_db_path = self._db_path
+
+        def test_connect():
+            return sqlite3.connect(test_db_path, timeout=2)
+
+        # Patch the connect function that gewe.py imported
+        self._connect_patcher = patch("WechatAPI.gewe.connect", test_connect)
+        self._connect_patcher.start()
+        return client
+
+    def test_second_message_completes_while_first_is_blocked(self):
+        """While the first message's process_message is blocked, a second
+        different message must still complete and be acknowledged."""
+        client = self._make_client_with_db()
+
+        msg1 = {"MsgType": 1, "MsgId": "1", "FromWxid": "user_a", "Content": {"string": "hello"}}
+        msg2 = {"MsgType": 1, "MsgId": "2", "FromWxid": "user_b", "Content": {"string": "world"}}
+        self._insert_message("app:1", msg1)
+        self._insert_message("app:2", msg2)
+
+        first_started = asyncio.Event()
+        first_release = asyncio.Event()
+        second_completed = asyncio.Event()
+        processed_order = []
+
+        class FakeXYBot:
+            async def process_message(self, message):
+                msg_id = message.get("MsgId", "")
+                if msg_id == "1":
+                    first_started.set()
+                    # Block until released
+                    await first_release.wait()
+                    processed_order.append("1")
+                elif msg_id == "2":
+                    processed_order.append("2")
+                    second_completed.set()
+
+        xybot = FakeXYBot()
+
+        async def run_test():
+            # Start consume in a task
+            consume_task = asyncio.create_task(client.consume(xybot))
+
+            # Wait for first message to start processing
+            await asyncio.wait_for(first_started.wait(), timeout=5)
+
+            # Wait for second message to complete while first is still blocked
+            await asyncio.wait_for(second_completed.wait(), timeout=5)
+
+            # Second message should be acknowledged
+            unacked = self._get_unacked()
+            unacked_keys = [r[1] for r in unacked]
+            # msg2 should be acked (payload=NULL), msg1 should still be pending
+            self.assertNotIn("app:2", unacked_keys,
+                             "Second message should be acknowledged while first is blocked")
+
+            # Release the first message
+            first_release.set()
+            await asyncio.sleep(0.5)
+
+            # Cancel consume
+            consume_task.cancel()
+            try:
+                await consume_task
+            except asyncio.CancelledError:
+                pass
+
+        asyncio.run(run_test())
+
+    def test_failure_does_not_block_other_messages(self):
+        """One message's failure and backoff must not block others."""
+        client = self._make_client_with_db()
+
+        msg1 = {"MsgType": 1, "MsgId": "10", "FromWxid": "user_a", "Content": {"string": "fail"}}
+        msg2 = {"MsgType": 1, "MsgId": "20", "FromWxid": "user_b", "Content": {"string": "ok"}}
+        self._insert_message("app:10", msg1)
+        self._insert_message("app:20", msg2)
+
+        second_completed = asyncio.Event()
+
+        class FakeXYBot:
+            async def process_message(self, message):
+                msg_id = message.get("MsgId", "")
+                if msg_id == "10":
+                    raise RuntimeError("simulated failure")
+                elif msg_id == "20":
+                    second_completed.set()
+
+        xybot = FakeXYBot()
+
+        async def run_test():
+            consume_task = asyncio.create_task(client.consume(xybot))
+
+            # Second message should complete despite first failing
+            await asyncio.wait_for(second_completed.wait(), timeout=5)
+
+            consume_task.cancel()
+            try:
+                await consume_task
+            except asyncio.CancelledError:
+                pass
+
+        asyncio.run(run_test())
+
+    def test_cancellation_leaves_unacked_recoverable(self):
+        """On cancellation, unacknowledged payloads remain in the inbox."""
+        client = self._make_client_with_db()
+
+        msg1 = {"MsgType": 1, "MsgId": "100", "FromWxid": "user_a", "Content": {"string": "blocked"}}
+        self._insert_message("app:100", msg1)
+
+        started = asyncio.Event()
+
+        class FakeXYBot:
+            async def process_message(self, message):
+                started.set()
+                # Block forever
+                await asyncio.Event().wait()
+
+        xybot = FakeXYBot()
+
+        async def run_test():
+            consume_task = asyncio.create_task(client.consume(xybot))
+            await asyncio.wait_for(started.wait(), timeout=5)
+
+            # Cancel while processing
+            consume_task.cancel()
+            try:
+                await consume_task
+            except asyncio.CancelledError:
+                pass
+
+            # Payload should still be in the inbox (not acked)
+            unacked = self._get_unacked()
+            self.assertEqual(len(unacked), 1)
+            self.assertEqual(unacked[0][1], "app:100")
+
+        asyncio.run(run_test())
 
 
 if __name__ == "__main__":
