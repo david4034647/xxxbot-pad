@@ -23,65 +23,15 @@ from urllib.parse import urlparse
 
 from loguru import logger
 
-try:  # pragma: no cover - exercised only when apscheduler is installed
-    from utils.decorators import (
-        on_article_message,
-        on_at_message,
-        on_file_message,
-        on_image_message,
-        on_text_message,
-        on_voice_message,
-    )
-    from utils.plugin_base import PluginBase
-except ModuleNotFoundError:  # pragma: no cover - test / minimal env fallback
-    # Minimal stand-ins so the plugin module remains importable in test
-    # environments that do not have apscheduler installed.  The decorators
-    # only attach metadata attributes; the real event dispatch is done by
-    # XYBot's EventManager which is not exercised in unit tests.
-    def _make_decorator(event_type: str):
-        def decorator_factory(priority=50):
-            # Bare usage: @on_text_message  (priority is the function).
-            if callable(priority):
-                target = priority
-                setattr(target, "_event_type", event_type)
-                setattr(target, "_priority", 50)
-                return target
-
-            # Parameterised usage: @on_text_message(priority=50)
-            def decorator(func):
-                setattr(func, "_event_type", event_type)
-                setattr(func, "_priority", min(max(priority, 0), 99))
-                return func
-
-            return decorator
-
-        return decorator_factory
-
-    on_text_message = _make_decorator("text_message")
-    on_at_message = _make_decorator("at_message")
-    on_image_message = _make_decorator("image_message")
-    on_voice_message = _make_decorator("voice_message")
-    on_file_message = _make_decorator("file_message")
-    on_article_message = _make_decorator("article_message")
-
-    class PluginBase:  # type: ignore[no-redef]
-        description: str = ""
-        author: str = ""
-        version: str = "1.0.0"
-        is_ai_platform: bool = False
-
-        def __init__(self) -> None:
-            self.enabled = False
-            self._scheduled_jobs: set = set()
-
-        async def on_enable(self, bot=None) -> None:
-            return
-
-        async def on_disable(self) -> None:
-            return
-
-        async def async_init(self) -> None:
-            return
+from utils.decorators import (
+    on_article_message,
+    on_at_message,
+    on_file_message,
+    on_image_message,
+    on_text_message,
+    on_voice_message,
+)
+from utils.plugin_base import PluginBase
 
 from plugins.LinkAI.client import ChatResult, LinkAIClient, LinkAIError
 from plugins.LinkAI.conversation import ConversationStore
@@ -132,6 +82,25 @@ _MAX_FILE_BYTES = 50 * 1024 * 1024
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _safe_exc_message(exc: Exception, api_key: str = "") -> str:
+    """Return a sanitized exception message safe for logging.
+
+    Strips the API key and any URL query parameters (which may contain
+    signed tokens) from the message.  Falls back to the exception class
+    name if the message is empty after sanitization.
+    """
+    msg = getattr(exc, "message", None) or str(exc) or exc.__class__.__name__
+    # Remove API key.
+    if api_key:
+        msg = msg.replace(api_key, "***")
+    # Remove URL query strings (signed URLs).
+    msg = re.sub(r"https?://\S*\?\S*", "<url-redacted>", msg)
+    # Cap length.
+    if len(msg) > 200:
+        msg = msg[:200] + "..."
+    return msg
 
 
 def _is_http_url(text: str) -> bool:
@@ -199,6 +168,23 @@ def _looks_like_mp3(data: bytes) -> bool:
         return True
     # MPEG audio frame sync: 0xFF Ex (where x has top 3 bits set).
     return data[0] == 0xFF and (data[1] & 0xE0) == 0xE0
+
+
+def _detect_image_mime(data: bytes) -> tuple[str, str]:
+    """Detect image MIME type and file extension from magic bytes.
+
+    Returns ``(content_type, extension)``.  Defaults to PNG for unknown
+    signatures.
+    """
+    if len(data) >= 3 and data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg", ".jpg"
+    if len(data) >= 8 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png", ".png"
+    if len(data) >= 6 and data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif", ".gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp", ".webp"
+    return "image/png", ".png"
 
 
 async def _default_silk_decoder(data: bytes) -> bytes:
@@ -343,6 +329,11 @@ class LinkAI(PluginBase):
                 media_store=self._media_store,
                 converter=self._mp3_to_silk,
             )
+        else:
+            # Keep the dispatcher's media store in sync.  This handles the
+            # text-first-then-voice case where the dispatcher was created
+            # with store=None and the store was lazily built later.
+            self._dispatcher.set_media_store(self._media_store)
         return self._dispatcher
 
     # ------------------------------------------------------------------
@@ -383,12 +374,14 @@ class LinkAI(PluginBase):
         )
 
     def _ensure_media_store(self) -> Any:
-        """Return the media store, lazily building it on first use."""
+        """Return the media store, lazily building it on first use.
+
+        Successful construction is cached.  Failed construction (e.g.
+        missing secrets) is NOT cached permanently: the next media request
+        will retry, allowing transient secret unavailability to recover.
+        """
         if self._media_store is not None:
             return self._media_store
-        if self._media_store_attempted:
-            return None
-        self._media_store_attempted = True
         try:
             self._media_store = self._build_media_store()
         except Exception as exc:  # noqa: BLE001
@@ -448,9 +441,12 @@ class LinkAI(PluginBase):
             prefix = "@" + bot_nickname
             if text.startswith(prefix):
                 remainder = text[len(prefix):]
-                # Strip leading whitespace (regular space, U+2005, etc.).
-                remainder = remainder.lstrip("  \t")
-                return remainder
+                # Require a boundary: end of string, or a recognized
+                # whitespace/separator character.  This prevents
+                # '@bothello' from being stripped as '@bot' + 'hello'.
+                if not remainder or remainder[0] in (" ", " ", "\t", "\xa0"):
+                    remainder = remainder.lstrip("  \t\xa0")
+                    return remainder
 
         # --- Strategy 2: split once on U+2005 ---
         if " " in text:
@@ -681,7 +677,7 @@ class LinkAI(PluginBase):
         try:
             result = await client.open_summary_chat(summary_id)
         except LinkAIError as exc:
-            logger.warning("LinkAI: open_summary_chat failed err={}", exc.message)
+            logger.warning("LinkAI: open_summary_chat failed err={}", _safe_exc_message(exc, self._api_key))
             await self._send_text(bot, message, "开启对话失败，请稍后再试。")
             return False
         file_id = result.get("file_id")
@@ -712,7 +708,7 @@ class LinkAI(PluginBase):
         try:
             result = await client.chat(request, file_id=file_id)
         except LinkAIError as exc:
-            logger.warning("LinkAI: chat failed err={}", exc.message)
+            logger.warning("LinkAI: chat failed err={}", _safe_exc_message(exc, self._api_key))
             await self._send_text(bot, message, "对话服务暂时不可用，请稍后再试。")
             return False
         except Exception as exc:  # noqa: BLE001
@@ -723,7 +719,7 @@ class LinkAI(PluginBase):
         try:
             await self._dispatch(bot, message, result)
         except MediaDispatchError as exc:
-            logger.warning("LinkAI: dispatch failed err={}", str(exc))
+            logger.warning("LinkAI: dispatch failed err={}", _safe_exc_message(exc, self._api_key))
             return False
         except Exception as exc:  # noqa: BLE001
             logger.warning("LinkAI: dispatch unexpected err={}", exc.__class__.__name__)
@@ -752,12 +748,13 @@ class LinkAI(PluginBase):
             return False
 
         # Upload image to media store to get an HTTPS URL.
+        content_type, ext = _detect_image_mime(image_bytes)
         try:
             record = await asyncio.to_thread(
                 media_store.put,
                 image_bytes,
-                filename="image.png",
-                content_type="image/png",
+                filename=f"image{ext}",
+                content_type=content_type,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("LinkAI: image upload failed err={}", exc.__class__.__name__)
@@ -781,7 +778,7 @@ class LinkAI(PluginBase):
         try:
             result = await client.chat(request, file_id=file_id)
         except LinkAIError as exc:
-            logger.warning("LinkAI: image chat failed err={}", exc.message)
+            logger.warning("LinkAI: image chat failed err={}", _safe_exc_message(exc, self._api_key))
             await self._send_text(bot, message, "图片分析失败，请稍后再试。")
             return False
         except Exception as exc:  # noqa: BLE001
@@ -839,7 +836,7 @@ class LinkAI(PluginBase):
         try:
             transcript = await client.transcribe(wav_bytes, filename=filename)
         except LinkAIError as exc:
-            logger.warning("LinkAI: transcribe failed err={}", exc.message)
+            logger.warning("LinkAI: transcribe failed err={}", _safe_exc_message(exc, self._api_key))
             await self._send_text(bot, message, "语音识别失败，请稍后再试。")
             return False
         except Exception as exc:  # noqa: BLE001
@@ -859,7 +856,7 @@ class LinkAI(PluginBase):
         try:
             result = await client.chat(request, file_id=file_id)
         except LinkAIError as exc:
-            logger.warning("LinkAI: voice chat failed err={}", exc.message)
+            logger.warning("LinkAI: voice chat failed err={}", _safe_exc_message(exc, self._api_key))
             await self._send_text(bot, message, "对话服务暂时不可用，请稍后再试。")
             return False
         except Exception as exc:  # noqa: BLE001
@@ -906,7 +903,7 @@ class LinkAI(PluginBase):
         try:
             result = await client.summarize_file(content, filename)
         except LinkAIError as exc:
-            logger.warning("LinkAI: summarize_file failed err={}", exc.message)
+            logger.warning("LinkAI: summarize_file failed err={}", _safe_exc_message(exc, self._api_key))
             await self._send_text(bot, message, "文件总结失败，请稍后再试。")
             return False
         except Exception as exc:  # noqa: BLE001
@@ -947,7 +944,7 @@ class LinkAI(PluginBase):
         try:
             result = await client.summarize_url(url)
         except LinkAIError as exc:
-            logger.warning("LinkAI: summarize_url failed err={}", exc.message)
+            logger.warning("LinkAI: summarize_url failed err={}", _safe_exc_message(exc, self._api_key))
             await self._send_text(bot, message, "链接总结失败，请稍后再试。")
             return False
         except Exception as exc:  # noqa: BLE001

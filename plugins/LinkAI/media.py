@@ -562,6 +562,15 @@ class MediaDispatcher:
     # Public API
     # ------------------------------------------------------------------
 
+    def set_media_store(self, media_store: Any) -> None:
+        """Update the media store used for voice-out and attachments.
+
+        Called by the plugin when a lazily-constructed store becomes
+        available after the dispatcher was first created (e.g. text-first
+        then voice).
+        """
+        self._store = media_store
+
     async def dispatch(self, message: Any, prepared: PreparedReply) -> None:
         """Send ``prepared`` to the chat identified by ``message``."""
         from_wxid = getattr(message, "FromWxid", "") or ""

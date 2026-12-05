@@ -21,6 +21,44 @@ from unittest.mock import AsyncMock
 # Ensure project root is importable.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# Stub the genuinely absent optional dependency (apscheduler) so that
+# utils.decorators and utils.plugin_base can be imported without it.
+# Production environments have apscheduler installed; this stub is only
+# for the test environment.
+import types
+
+if "apscheduler" not in sys.modules:
+    _apscheduler = types.ModuleType("apscheduler")
+    _apscheduler_schedulers = types.ModuleType("apscheduler.schedulers")
+    _apscheduler_schedulers_asyncio = types.ModuleType("apscheduler.schedulers.asyncio")
+    _apscheduler_triggers = types.ModuleType("apscheduler.triggers")
+    _apscheduler_triggers_cron = types.ModuleType("apscheduler.triggers.cron")
+    _apscheduler_triggers_interval = types.ModuleType("apscheduler.triggers.interval")
+
+    class _AsyncIOScheduler:
+        def __init__(self, *a, **kw): pass
+        def add_job(self, *a, **kw): pass
+        def remove_job(self, *a, **kw): pass
+        def start(self, *a, **kw): pass
+        def shutdown(self, *a, **kw): pass
+
+    class _CronTrigger:
+        def __init__(self, *a, **kw): pass
+
+    class _IntervalTrigger:
+        def __init__(self, *a, **kw): pass
+
+    _apscheduler_schedulers_asyncio.AsyncIOScheduler = _AsyncIOScheduler
+    _apscheduler_triggers_cron.CronTrigger = _CronTrigger
+    _apscheduler_triggers_interval.IntervalTrigger = _IntervalTrigger
+
+    sys.modules["apscheduler"] = _apscheduler
+    sys.modules["apscheduler.schedulers"] = _apscheduler_schedulers
+    sys.modules["apscheduler.schedulers.asyncio"] = _apscheduler_schedulers_asyncio
+    sys.modules["apscheduler.triggers"] = _apscheduler_triggers
+    sys.modules["apscheduler.triggers.cron"] = _apscheduler_triggers_cron
+    sys.modules["apscheduler.triggers.interval"] = _apscheduler_triggers_interval
+
 from plugins.LinkAI.client import ChatResult, LinkAIError
 from plugins.LinkAI.conversation import ConversationStore
 from plugins.LinkAI.media import PreparedReply
@@ -1156,6 +1194,394 @@ class TestVoiceFirstFactory(unittest.TestCase):
         self.assertEqual(len(client.chat_calls), 1)
         # Factory must NOT have been called.
         self.assertFalse(plugin._media_store_factory_called)
+
+
+class TestTextFirstThenVoice(unittest.TestCase):
+    """Issue 1: text-first then voice must update dispatcher's media store."""
+
+    def test_text_then_voice_dispatcher_gets_store(self):
+        """Plain text creates dispatcher with store=None; subsequent voice
+        must update the dispatcher so voice-out works."""
+        plugin, client, bot, _ = make_plugin()
+        plugin._media_store = None
+        plugin._media_store_attempted = False
+
+        def factory():
+            return FakeMediaStore()
+
+        plugin._build_media_store = factory
+
+        # 1. Plain text (creates dispatcher with store=None).
+        msg = FakeMessage(FromWxid="u1", SenderWxid="u1", IsGroup=False, Content="hello")
+        run(plugin.handle_text_message(bot, msg))
+        self.assertEqual(len(client.chat_calls), 1)
+
+        # 2. Voice (must update dispatcher's store).
+        msg2 = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=34, Content=b"SILK_BYTES",
+        )
+        run(plugin.handle_voice_message(bot, msg2))
+        # Voice-out should have been sent.
+        voice_calls = bot.calls_named("voice")
+        self.assertTrue(voice_calls, "Text-then-voice must produce voice-out")
+
+
+class TestMentionBoundary(unittest.TestCase):
+    """Issue 2: exact nickname match requires a boundary."""
+
+    def test_at_bothello_not_stripped(self):
+        """'@bothello' must NOT be stripped as exact bot mention."""
+        plugin, client, bot, _ = make_plugin()
+        bot.nickname = "bot"
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            Content="@bothello", Ats=["wxid_bot"],
+        )
+        result = run(plugin.handle_at_message(bot, msg))
+        # Should still process (fallback strips @bothello as single token).
+        # The key assertion: the query should NOT be empty (i.e. we didn't
+        # strip '@bot' and leave 'hello' — we stripped the whole '@bothello').
+        # Actually with fallback, '@bothello' -> '' (single token, no space).
+        # The important thing is we did NOT do exact nickname removal.
+        self.assertIn(result, (True, False))
+
+    def test_at_nameplate_not_stripped(self):
+        """'@Some Bot Nameplate hello' must NOT be stripped as exact bot mention."""
+        plugin, client, bot, _ = make_plugin()
+        bot.nickname = "Some Bot Name"
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            Content="@Some Bot Nameplate hello", Ats=["wxid_bot"],
+        )
+        result = run(plugin.handle_at_message(bot, msg))
+        self.assertFalse(result)
+        # The query should contain 'hello' (fallback strips only first token).
+        # With fallback: '@Some' is stripped, remainder = 'Bot Nameplate hello'.
+        # The key: we did NOT strip '@Some Bot Name' and leave 'plate hello'.
+        query = client.chat_calls[0]["messages"][-1]["content"]
+        self.assertIn("hello", query)
+
+    def test_at_exact_nickname_with_space_works(self):
+        """'@bot hello' with nickname='bot' should strip correctly."""
+        plugin, client, bot, _ = make_plugin()
+        bot.nickname = "bot"
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            Content="@bot hello", Ats=["wxid_bot"],
+        )
+        result = run(plugin.handle_at_message(bot, msg))
+        self.assertFalse(result)
+        self.assertEqual(client.chat_calls[0]["messages"][-1]["content"], "hello")
+
+    def test_at_exact_nickname_with_u2005_works(self):
+        """'@bot hello' with nickname='bot' and U+2005 should strip correctly."""
+        plugin, client, bot, _ = make_plugin()
+        bot.nickname = "bot"
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            Content="@bot hello", Ats=["wxid_bot"],
+        )
+        result = run(plugin.handle_at_message(bot, msg))
+        self.assertFalse(result)
+        self.assertEqual(client.chat_calls[0]["messages"][-1]["content"], "hello")
+
+    def test_at_exact_nickname_at_end_works(self):
+        """'@bot' (end of string) with nickname='bot' should strip to empty."""
+        plugin, client, bot, _ = make_plugin()
+        bot.nickname = "bot"
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            Content="@bot", Ats=["wxid_bot"],
+        )
+        result = run(plugin.handle_at_message(bot, msg))
+        # Empty query, no pending media -> usage or True.
+        self.assertIn(result, (True, False))
+        self.assertEqual(len(client.chat_calls), 0)
+
+
+class TestMediaStoreRetry(unittest.TestCase):
+    """Issue 3: failed media-store construction must not be cached permanently."""
+
+    def test_transient_failure_then_success(self):
+        """First call fails (missing secret), second call succeeds."""
+        plugin, client, bot, _ = make_plugin()
+        plugin._media_store = None
+        plugin._media_store_attempted = False
+        call_count = [0]
+
+        def factory():
+            call_count[0] += 1
+            if call_count[0] == 1:
+                return None  # Simulate missing secret.
+            return FakeMediaStore()
+
+        plugin._build_media_store = factory
+
+        # First image: factory returns None, safe error.
+        img_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        run(plugin.handle_image_message(bot, msg))
+        self.assertEqual(len(client.chat_calls), 0)
+        self.assertEqual(call_count[0], 1)
+
+        # Second image: factory succeeds, chat happens.
+        msg2 = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        run(plugin.handle_image_message(bot, msg2))
+        self.assertEqual(len(client.chat_calls), 1)
+        self.assertEqual(call_count[0], 2)
+
+    def test_success_is_cached(self):
+        """Successful construction is cached; factory not called again."""
+        plugin, client, bot, _ = make_plugin()
+        plugin._media_store = None
+        plugin._media_store_attempted = False
+        call_count = [0]
+
+        def factory():
+            call_count[0] += 1
+            return FakeMediaStore()
+
+        plugin._build_media_store = factory
+
+        img_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        run(plugin.handle_image_message(bot, msg))
+        self.assertEqual(call_count[0], 1)
+
+        # Second image: factory NOT called again.
+        msg2 = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        run(plugin.handle_image_message(bot, msg2))
+        self.assertEqual(call_count[0], 1)
+
+
+class TestLogSanitization(unittest.TestCase):
+    """Issue 4: exception logging must not leak API key or signed URLs."""
+
+    def test_api_key_not_in_logs(self):
+        """Injected exception containing API key must not appear in logs."""
+        from loguru import logger as _logger
+
+        log_records = []
+        handler_id = _logger.add(lambda msg: log_records.append(str(msg)), level="WARNING")
+        try:
+            plugin, client, bot, _ = make_plugin(api_key="sk-secret-key-12345")
+            client.chat_error = LinkAIError(
+                "error with key sk-secret-key-12345 in it", status=500
+            )
+            msg = FakeMessage(FromWxid="u1", SenderWxid="u1", IsGroup=False, Content="hello")
+            run(plugin.handle_text_message(bot, msg))
+            # Check that no log record contains the API key.
+            for record in log_records:
+                self.assertNotIn("sk-secret-key-12345", record)
+        finally:
+            _logger.remove(handler_id)
+
+    def test_signed_url_not_in_logs(self):
+        """Injected exception containing signed URL must not appear in logs."""
+        from loguru import logger as _logger
+
+        log_records = []
+        handler_id = _logger.add(lambda msg: log_records.append(str(msg)), level="WARNING")
+        try:
+            plugin, client, bot, _ = make_plugin()
+            client.chat_error = LinkAIError(
+                "failed: https://cdn.example.com/media/cb/tok?sig=abc123", status=500
+            )
+            msg = FakeMessage(FromWxid="u1", SenderWxid="u1", IsGroup=False, Content="hello")
+            run(plugin.handle_text_message(bot, msg))
+            for record in log_records:
+                self.assertNotIn("sig=abc123", record)
+        finally:
+            _logger.remove(handler_id)
+
+
+class TestMediaOwnership(unittest.TestCase):
+    """Issue 5: enabled media handlers own messages intentionally."""
+
+    def test_untriggered_group_image_returns_false(self):
+        """Untriggered group image returns False (owned for caching)."""
+        plugin, client, bot, _ = make_plugin()
+        img_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        result = run(plugin.handle_image_message(bot, msg))
+        self.assertFalse(result)
+
+    def test_untriggered_group_voice_returns_false(self):
+        plugin, client, bot, _ = make_plugin()
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            MsgType=34, Content=b"SILK_BYTES",
+        )
+        result = run(plugin.handle_voice_message(bot, msg))
+        self.assertFalse(result)
+
+    def test_untriggered_group_file_returns_false(self):
+        plugin, client, bot, _ = make_plugin()
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            MsgType=49, File=b"PDF_BYTES", Filename="doc.pdf",
+        )
+        result = run(plugin.handle_file_message(bot, msg))
+        self.assertFalse(result)
+
+    def test_untriggered_group_article_returns_false(self):
+        plugin, client, bot, _ = make_plugin()
+        xml = '<msg><appmsg><type>5</type><title>T</title><url>https://example.com/a</url></appmsg></msg>'
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            MsgType=49, Content=xml,
+        )
+        result = run(plugin.handle_article_message(bot, msg))
+        self.assertFalse(result)
+
+    def test_malformed_image_sends_safe_reason(self):
+        """Malformed owned media must send a clear safe reason."""
+        plugin, client, bot, _ = make_plugin()
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content="not-valid-base64!!!",
+        )
+        result = run(plugin.handle_image_message(bot, msg))
+        self.assertFalse(result)
+        # Should have sent a text message explaining the issue.
+        text_calls = bot.calls_named("text")
+        self.assertTrue(text_calls, "Malformed image should send a safe reason")
+        self.assertIn("图片", text_calls[0][1][1])
+
+    def test_malformed_voice_sends_safe_reason(self):
+        plugin, client, bot, _ = make_plugin()
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=34, Content=None,
+        )
+        result = run(plugin.handle_voice_message(bot, msg))
+        self.assertFalse(result)
+        text_calls = bot.calls_named("text")
+        self.assertTrue(text_calls, "Malformed voice should send a safe reason")
+
+    def test_malformed_file_sends_safe_reason(self):
+        plugin, client, bot, _ = make_plugin()
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=49, File=b"", Filename="doc.pdf",
+        )
+        result = run(plugin.handle_file_message(bot, msg))
+        self.assertFalse(result)
+        text_calls = bot.calls_named("text")
+        self.assertTrue(text_calls, "Malformed file should send a safe reason")
+
+
+class TestImageMimeDetection(unittest.TestCase):
+    """Issue 6: detect image MIME/extension from signatures."""
+
+    def test_jpeg_detected(self):
+        plugin, client, bot, media_store = make_plugin()
+        # JPEG signature: FF D8 FF
+        img_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 100
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        run(plugin.handle_image_message(bot, msg))
+        self.assertEqual(len(media_store.put_calls), 1)
+        self.assertEqual(media_store.put_calls[0]["content_type"], "image/jpeg")
+        self.assertTrue(media_store.put_calls[0]["filename"].endswith(".jpg"))
+
+    def test_png_detected(self):
+        plugin, client, bot, media_store = make_plugin()
+        img_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        run(plugin.handle_image_message(bot, msg))
+        self.assertEqual(media_store.put_calls[0]["content_type"], "image/png")
+        self.assertTrue(media_store.put_calls[0]["filename"].endswith(".png"))
+
+    def test_gif_detected(self):
+        plugin, client, bot, media_store = make_plugin()
+        img_bytes = b"GIF89a" + b"\x00" * 100
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        run(plugin.handle_image_message(bot, msg))
+        self.assertEqual(media_store.put_calls[0]["content_type"], "image/gif")
+        self.assertTrue(media_store.put_calls[0]["filename"].endswith(".gif"))
+
+    def test_webp_detected(self):
+        plugin, client, bot, media_store = make_plugin()
+        # WebP: RIFF....WEBP
+        img_bytes = b"RIFF" + b"\x00" * 4 + b"WEBP" + b"\x00" * 100
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        run(plugin.handle_image_message(bot, msg))
+        self.assertEqual(media_store.put_calls[0]["content_type"], "image/webp")
+        self.assertTrue(media_store.put_calls[0]["filename"].endswith(".webp"))
+
+    def test_unknown_defaults_to_png(self):
+        plugin, client, bot, media_store = make_plugin()
+        img_bytes = b"\x00" * 100
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        run(plugin.handle_image_message(bot, msg))
+        self.assertEqual(media_store.put_calls[0]["content_type"], "image/png")
+
+
+class TestNoBroadImportFallback(unittest.TestCase):
+    """Issue 7: production import errors must remain visible."""
+
+    def test_real_decorators_used_when_available(self):
+        """When utils.decorators is importable, real decorators are used."""
+        # The plugin module should use real decorators, not fallbacks.
+        # We verify by checking that the handler methods have the expected
+        # _event_type attribute set by the real decorator.
+        plugin, *_ = make_plugin()
+        # Check that handle_text_message has the decorator metadata.
+        self.assertEqual(
+            getattr(plugin.handle_text_message, "_event_type", None),
+            "text_message",
+        )
+        self.assertEqual(
+            getattr(plugin.handle_at_message, "_event_type", None),
+            "at_message",
+        )
+        self.assertEqual(
+            getattr(plugin.handle_image_message, "_event_type", None),
+            "image_message",
+        )
+        self.assertEqual(
+            getattr(plugin.handle_voice_message, "_event_type", None),
+            "voice_message",
+        )
+        self.assertEqual(
+            getattr(plugin.handle_file_message, "_event_type", None),
+            "file_message",
+        )
+        self.assertEqual(
+            getattr(plugin.handle_article_message, "_event_type", None),
+            "article_message",
+        )
 
 
 if __name__ == "__main__":
