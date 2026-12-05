@@ -1,0 +1,36 @@
+[LinkAI]
+# 是否启用 LinkAI 插件
+enable = true
+
+# LinkAI API 密钥（必填，留空则插件在被触发时提示配置错误）
+api-key = ""
+
+# LinkAI API 基础地址
+base-url = "https://api.link-ai.tech"
+
+# 应用代码（app_code）
+app-code = "42RTAKcw"
+
+# 群聊触发前缀；私聊无需前缀
+trigger-prefix = "/ai"
+
+# 每个会话最多保留的消息条数（user+assistant 合计）
+max-context-messages = 300
+
+# 每个会话最多使用的 token 数（粗略估算）
+max-context-tokens = 32000
+
+# 图片缓存秒数（群聊未触发图片 / 私聊图片追问窗口）
+image-cache-seconds = 300
+
+# 私聊图片默认分析提示词
+default-image-prompt = "请详细描述这张图片"
+
+# 单次 API 请求超时秒数
+request-timeout-seconds = 180
+
+# 可选 HTTP 代理（例如 "http://127.0.0.1:7890"），留空表示不走代理
+http-proxy = ""
+
+# 可选 TTS 音色（例如 "alloy"），留空使用 LinkAI 默认
+# voice = "alloy"

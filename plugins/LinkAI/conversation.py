@@ -143,6 +143,10 @@ class ConversationStore:
     def set_summary(self, key: str, summary_id: str) -> None:
         self._conv(key).summary_id = summary_id
 
+    def summary_id(self, key: str) -> str | None:
+        conv = self._conversations.get(key)
+        return conv.summary_id if conv is not None else None
+
     def open_document(self, key: str, file_id: str) -> bool:
         conv = self._conversations.get(key)
         if conv is None or conv.summary_id is None:

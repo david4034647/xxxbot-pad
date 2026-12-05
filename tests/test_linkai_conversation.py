@@ -234,6 +234,21 @@ class TestDocumentState(unittest.TestCase):
         self.assertFalse(store.open_document("k", "file-2"))
         self.assertIsNone(store.get_pending_media("k", "image"))
 
+    def test_summary_id_getter_returns_none_when_unset(self) -> None:
+        store = ConversationStore(max_messages=10, max_tokens=1_000)
+        self.assertIsNone(store.summary_id("missing"))
+
+    def test_summary_id_getter_returns_value_after_set(self) -> None:
+        store = ConversationStore(max_messages=10, max_tokens=1_000)
+        store.set_summary("k", "summary-1")
+        self.assertEqual(store.summary_id("k"), "summary-1")
+
+    def test_summary_id_cleared_by_reset(self) -> None:
+        store = ConversationStore(max_messages=10, max_tokens=1_000)
+        store.set_summary("k", "summary-1")
+        store.reset("k")
+        self.assertIsNone(store.summary_id("k"))
+
 
 class TestPendingMedia(unittest.TestCase):
     def test_set_get_consume_clear(self) -> None:

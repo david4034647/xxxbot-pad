@@ -224,6 +224,9 @@ plugins/AutoSummary/config.toml
 plugins/Dify/config.toml
 plugins/DifyConversationManager/config.toml
 plugins/OpenAIAPI/config.toml
+plugins/LinkAI/config.toml
+plugins/LinkAI/temp_*/
+plugins/LinkAI/*.tmp
 resource/accounts/
 redis_data/
 logs/
