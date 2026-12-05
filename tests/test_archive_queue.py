@@ -478,5 +478,181 @@ class InboxArchiveIntegrationTests(unittest.TestCase):
         self.assertEqual(len(self._inbox_rows()), 2)
 
 
+class InboxArchiveAtomicityTests(unittest.TestCase):
+    """Archive INSERT failures must roll back BOTH inserts and surface an
+    error so the receiver can retry safely.  Swallowing the error would
+    silently lose whitelisted archive rows while committing the inbox row.
+    """
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self._td.name) / "inbox.sqlite3")
+        self.cfg_path = Path(self._td.name) / "main_config.toml"
+        self._orig_db = _INBOX.DB
+        _INBOX.DB = self.db_path
+        _INBOX.archive_config = _ARCHIVE_CONFIG.ArchiveConfig(path=self.cfg_path)
+        _INBOX.archive_queue = _ARCHIVE_QUEUE.ArchiveQueue(db_path=self.db_path)
+        _INBOX.initialize()
+
+    def tearDown(self):
+        _INBOX.DB = self._orig_db
+        self._td.cleanup()
+
+    def _write_cfg(self, body):
+        self.cfg_path.write_text(body, encoding="utf-8")
+        os.utime(self.cfg_path, (time.time() + 2, time.time() + 2))
+
+    def _inbox_count(self):
+        conn = sqlite3.connect(self.db_path)
+        n = conn.execute("SELECT COUNT(*) FROM inbox").fetchone()[0]
+        conn.close()
+        return n
+
+    def _archive_count(self):
+        conn = sqlite3.connect(self.db_path)
+        n = conn.execute("SELECT COUNT(*) FROM archive_queue").fetchone()[0]
+        conn.close()
+        return n
+
+    def test_archive_insert_failure_rolls_back_both_and_raises(self):
+        self._write_cfg(
+            f'[GroupArchive]\nenabled = true\ngroup-whitelist = ["{fx.GROUP_WXID}"]\n'
+        )
+        # Drop archive_queue AFTER schema init to simulate a guaranteed-loss
+        # state where the archive INSERT will fail.
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DROP TABLE archive_queue")
+        conn.commit()
+        conn.close()
+
+        with self.assertRaises(sqlite3.Error):
+            _INBOX.enqueue(fx.clone(fx.V1_GROUP_TEXT))
+
+        # BOTH inserts must be rolled back: no inbox row, no archive row.
+        self.assertEqual(self._inbox_count(), 0)
+
+    def test_duplicate_retry_after_archive_failure_is_idempotent(self):
+        self._write_cfg(
+            f'[GroupArchive]\nenabled = true\ngroup-whitelist = ["{fx.GROUP_WXID}"]\n'
+        )
+        # Break archive.
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DROP TABLE archive_queue")
+        conn.commit()
+        conn.close()
+
+        with self.assertRaises(sqlite3.Error):
+            _INBOX.enqueue(fx.clone(fx.V1_GROUP_TEXT))
+        self.assertEqual(self._inbox_count(), 0)
+
+        # Receiver "retries" by fixing schema and re-calling enqueue with the
+        # same event.  Both inserts must now succeed exactly once.
+        _INBOX.archive_queue.initialize()
+        _INBOX.enqueue(fx.clone(fx.V1_GROUP_TEXT))
+        self.assertEqual(self._inbox_count(), 1)
+        self.assertEqual(self._archive_count(), 1)
+
+        # Idempotent duplicate after success: still 1/1.
+        _INBOX.enqueue(fx.clone(fx.V1_GROUP_TEXT))
+        self.assertEqual(self._inbox_count(), 1)
+        self.assertEqual(self._archive_count(), 1)
+
+    def test_archive_disabled_private_event_unaffected_by_drop(self):
+        # When archive is disabled, dropping archive_queue must not break
+        # normal private-message enqueue.
+        self._write_cfg('[GroupArchive]\nenabled = false\ngroup-whitelist = []\n')
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DROP TABLE archive_queue")
+        conn.commit()
+        conn.close()
+
+        _INBOX.enqueue(fx.clone(fx.V1_PRIVATE_TEXT))
+        self.assertEqual(self._inbox_count(), 1)
+
+
+class InboxArchiveStartupTests(unittest.TestCase):
+    """Startup behavior: if archive is enabled and schema init fails, the
+    failure must surface.  If archive is disabled/missing, normal inbox
+    startup must proceed."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self._td.name) / "inbox.sqlite3")
+        self.cfg_path = Path(self._td.name) / "main_config.toml"
+        self._orig_db = _INBOX.DB
+        _INBOX.DB = self.db_path
+        _INBOX.archive_config = _ARCHIVE_CONFIG.ArchiveConfig(path=self.cfg_path)
+        _INBOX.archive_queue = _ARCHIVE_QUEUE.ArchiveQueue(db_path=self.db_path)
+
+    def tearDown(self):
+        _INBOX.DB = self._orig_db
+        self._td.cleanup()
+
+    def _write_cfg(self, body):
+        self.cfg_path.write_text(body, encoding="utf-8")
+        os.utime(self.cfg_path, (time.time() + 2, time.time() + 2))
+
+    def test_initialize_raises_when_archive_enabled_and_schema_fails(self):
+        self._write_cfg(
+            f'[GroupArchive]\nenabled = true\ngroup-whitelist = ["{fx.GROUP_WXID}"]\n'
+        )
+
+        class _BoomQueue:
+            def __init__(self):
+                self.db_path = None
+
+            def initialize(self):
+                raise sqlite3.OperationalError("simulated schema failure")
+
+        _INBOX.archive_queue = _BoomQueue()
+        with self.assertRaises(sqlite3.Error):
+            _INBOX.initialize()
+
+    def test_initialize_succeeds_when_archive_disabled_and_schema_fails(self):
+        self._write_cfg('[GroupArchive]\nenabled = false\ngroup-whitelist = []\n')
+
+        class _BoomQueue:
+            def __init__(self):
+                self.db_path = None
+
+            def initialize(self):
+                raise sqlite3.OperationalError("simulated schema failure")
+
+        _INBOX.archive_queue = _BoomQueue()
+        # Must not raise.
+        _INBOX.initialize()
+        # Normal inbox table must exist.
+        conn = sqlite3.connect(self.db_path)
+        names = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        conn.close()
+        self.assertIn("inbox", names)
+
+    def test_initialize_succeeds_when_config_missing_and_schema_fails(self):
+        # No config file at all -> archive disabled by default.
+        class _BoomQueue:
+            def __init__(self):
+                self.db_path = None
+
+            def initialize(self):
+                raise sqlite3.OperationalError("simulated schema failure")
+
+        _INBOX.archive_queue = _BoomQueue()
+        _INBOX.initialize()  # must not raise
+        conn = sqlite3.connect(self.db_path)
+        names = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        conn.close()
+        self.assertIn("inbox", names)
+
+
 if __name__ == "__main__":
     unittest.main()

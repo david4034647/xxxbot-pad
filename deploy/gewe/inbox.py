@@ -37,15 +37,24 @@ def initialize():
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY, event_key TEXT UNIQUE, payload TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS failures (id INTEGER PRIMARY KEY, attempts INTEGER NOT NULL)")
-    # Initialize the archive queue schema in the same DB.  Failures here
-    # must not break the normal inbox path.
+    # Initialize the archive queue schema in the same DB.
+    # If archive is enabled and schema init fails, surface the error so the
+    # receiver does not start in a guaranteed-loss state.  If archive is
+    # disabled or config is missing, preserve normal inbox startup.
+    archive_queue.db_path = DB
     try:
-        # Keep archive_queue pointed at the same DB path in case DB was
-        # monkey-patched before initialize().
-        archive_queue.db_path = DB
-        archive_queue.initialize()
+        archive_enabled = bool(archive_config.enabled)
     except Exception as exc:  # pragma: no cover - defensive
-        log.warning("archive queue initialize failed: %s", exc)
+        log.warning("archive config probe failed during initialize: %s", exc)
+        archive_enabled = False
+    try:
+        archive_queue.initialize()
+    except Exception as exc:
+        if archive_enabled:
+            # Archive is enabled but we cannot create its schema: this is a
+            # guaranteed-loss state for whitelisted groups.  Fail clearly.
+            raise
+        log.warning("archive queue initialize failed (archive disabled): %s", exc)
 
 
 def secret(name):
@@ -140,25 +149,22 @@ def enqueue(event):
 
     now = time.time()
     # Single transaction: normal inbox insert + optional archive insert.
-    # Archive failures must not silently drop the normal inbox event.
+    # If archive is enabled and the archive INSERT fails, the exception
+    # propagates out of the ``with connect()`` block, which rolls back BOTH
+    # inserts.  This guarantees the receiver can retry safely: a whitelisted
+    # group event is never silently half-committed.
     with connect() as db:
         db.execute(
             "INSERT OR IGNORE INTO inbox(event_key,payload) VALUES (?,?)",
             (full_key, payload),
         )
         if should_archive:
-            try:
-                db.execute(
-                    """
-                    INSERT OR IGNORE INTO archive_queue
-                        (event_key, group_wxid, raw_payload, normalized_payload,
-                         enqueued_at, attempts, available_at)
-                    VALUES (?, ?, ?, ?, ?, 0, ?)
-                    """,
-                    (full_key, group_wxid, raw_json, payload, now, now),
-                )
-            except sqlite3.Error as exc:
-                # Log and continue; the inbox row above is still committed
-                # because we are inside a single ``with connect()`` block
-                # and have not raised.
-                log.warning("archive enqueue failed for %s: %s", full_key, exc)
+            db.execute(
+                """
+                INSERT OR IGNORE INTO archive_queue
+                    (event_key, group_wxid, raw_payload, normalized_payload,
+                     enqueued_at, attempts, available_at)
+                VALUES (?, ?, ?, ?, ?, 0, ?)
+                """,
+                (full_key, group_wxid, raw_json, payload, now, now),
+            )
