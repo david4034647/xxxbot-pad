@@ -134,6 +134,30 @@ class MediaStorePutTests(unittest.TestCase):
         record = store.put(b"hello", filename="a.txt", content_type="text/plain")
         self.assertEqual(record.url, f"https://cb.example.com/m/{record.token}")
 
+    def test_serving_only_store_allows_construction_without_public_base_url(self):
+        # Construction must succeed even when neither public_base_url nor
+        # url_callback is provided; only URL generation requires them.
+        store = TemporaryMediaStore(
+            root=self.root,
+            callback_key="cb-secret",
+            ttl_seconds=60,
+            max_bytes=1024,
+        )
+        self.assertIsNotNone(store)
+
+    def test_put_without_public_base_url_raises_clear_error(self):
+        """A serving-only store (no public_base_url) must raise a clear
+        error when URL generation is requested via put()."""
+        store = TemporaryMediaStore(
+            root=self.root,
+            callback_key="cb-secret",
+            ttl_seconds=60,
+            max_bytes=1024,
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            store.put(b"hello", filename="a.txt", content_type="text/plain")
+        self.assertIn("public_base_url", str(ctx.exception))
+
 
 class MediaStoreResolveTests(unittest.TestCase):
     def setUp(self):
@@ -203,6 +227,135 @@ class MediaStoreResolveTests(unittest.TestCase):
         self.assertTrue((self.root / alive.token).exists())
         self.assertFalse(expired_path.exists())
         self.assertTrue(unrelated.exists())
+
+    def test_cleanup_expired_removes_sidecar_alongside_blob(self):
+        store = TemporaryMediaStore(
+            root=self.root,
+            public_base_url="https://public.example.com",
+            callback_key="cb-secret",
+            ttl_seconds=60,
+            max_bytes=1024,
+        )
+        record = store.put(b"dead", filename="b.txt", content_type="text/plain")
+        blob = self.root / record.token
+        sidecar = self.root / (record.token + ".json")
+        # Backdate both files.
+        old = time.time() - 3600
+        os.utime(blob, (old, old))
+        if sidecar.exists():
+            os.utime(sidecar, (old, old))
+        store.cleanup_expired()
+        self.assertFalse(blob.exists())
+        self.assertFalse(sidecar.exists())
+
+
+class MediaStoreCrossInstanceTests(unittest.TestCase):
+    """Regression: bot and standalone receiver run in different processes
+    and therefore use different store instances.  Metadata must survive
+    via an on-disk sidecar so a fresh instance returns identical bytes,
+    MIME type, and filename."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_resolve_through_fresh_instance_returns_identical_metadata(self):
+        writer = TemporaryMediaStore(
+            root=self.root,
+            public_base_url="https://public.example.com",
+            callback_key="cb-secret",
+            ttl_seconds=60,
+            max_bytes=1024,
+        )
+        record = writer.put(
+            b"hello world", filename="réport final.pdf", content_type="application/pdf"
+        )
+        # Simulate a separate process by constructing a fresh store instance
+        # over the same root.  No shared in-memory state.
+        reader = TemporaryMediaStore(
+            root=self.root,
+            callback_key="cb-secret",
+            ttl_seconds=60,
+            max_bytes=1024,
+        )
+        item = reader.resolve(record.token)
+        self.assertIsNotNone(item)
+        self.assertEqual(item.data, b"hello world")
+        self.assertEqual(item.content_type, "application/pdf")
+        self.assertEqual(item.filename, record.filename)
+        self.assertEqual(item.size, 11)
+
+    def test_expired_resolve_via_fresh_instance_removes_blob_and_sidecar(self):
+        writer = TemporaryMediaStore(
+            root=self.root,
+            public_base_url="https://public.example.com",
+            callback_key="cb-secret",
+            ttl_seconds=60,
+            max_bytes=1024,
+        )
+        record = writer.put(b"hello", filename="a.txt", content_type="text/plain")
+        blob = self.root / record.token
+        sidecar = self.root / (record.token + ".json")
+        old = time.time() - 3600
+        os.utime(blob, (old, old))
+        if sidecar.exists():
+            os.utime(sidecar, (old, old))
+        reader = TemporaryMediaStore(
+            root=self.root,
+            callback_key="cb-secret",
+            ttl_seconds=60,
+            max_bytes=1024,
+        )
+        self.assertIsNone(reader.resolve(record.token))
+        self.assertFalse(blob.exists())
+        self.assertFalse(sidecar.exists())
+
+
+class MediaStoreCollisionTests(unittest.TestCase):
+    """Regression: token collision handling must be atomic across processes
+    and resolve must never observe a blob without its metadata sidecar."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_put_collision_does_not_overwrite_existing_blob(self):
+        store = TemporaryMediaStore(
+            root=self.root,
+            public_base_url="https://public.example.com",
+            callback_key="cb-secret",
+            ttl_seconds=60,
+            max_bytes=1024,
+        )
+        # Pre-populate a blob at a known token to simulate a collision.
+        forced_token = "A" * 32
+        (self.root / forced_token).write_bytes(b"original")
+        # Force the token generator to return our colliding token once.
+        original_new_token = store._new_token
+        calls = {"n": 0}
+
+        def fake_new_token():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return forced_token
+            return original_new_token()
+
+        store._new_token = fake_new_token
+        # The colliding put must not clobber the existing file.  It may
+        # either retry with a fresh token or raise; either way the original
+        # bytes must be intact.
+        try:
+            record = store.put(b"attacker", filename="x.txt", content_type="text/plain")
+            self.assertNotEqual(record.token, forced_token)
+        except FileExistsError:
+            pass
+        self.assertEqual((self.root / forced_token).read_bytes(), b"original")
 
 
 # ---------------------------------------------------------------------------
@@ -324,6 +477,144 @@ class ReceiverGetTests(unittest.TestCase):
         self.assertEqual(status, 404)
         status, _, _ = self._request("/other")
         self.assertEqual(status, 404)
+
+
+class ReceiverModuleContractTests(unittest.TestCase):
+    """Regression: ``Receiver`` must remain a callable handler class that
+    can be passed directly to ``ThreadingHTTPServer`` for backwards
+    compatibility.  It must not be ``None``."""
+
+    def test_receiver_symbol_is_callable(self):
+        receiver = _load_receiver_with_store(None)
+        self.assertTrue(callable(receiver.Receiver),
+                        "receiver.Receiver must be callable, not None")
+
+    def test_receiver_is_a_handler_class_or_factory(self):
+        # Either a BaseHTTPRequestHandler subclass or a zero-arg factory
+        # returning one is acceptable; both are callable.
+        from http.server import BaseHTTPRequestHandler
+        receiver = _load_receiver_with_store(None)
+        target = receiver.Receiver
+        if isinstance(target, type):
+            self.assertTrue(issubclass(target, BaseHTTPRequestHandler))
+
+
+class ReceiverSchedulerTests(unittest.TestCase):
+    """Regression: production runner must schedule periodic cleanup of the
+    media store.  The scheduler must be injectable for tests and must NOT
+    start a thread merely on module import."""
+
+    def test_module_import_does_not_start_cleanup_thread(self):
+        before = {t.name for t in threading.enumerate()}
+        _load_receiver_with_store(None)
+        after = {t.name for t in threading.enumerate()}
+        new_threads = after - before
+        cleanup_threads = {n for n in new_threads if "cleanup" in n.lower() or "gewe" in n.lower()}
+        self.assertEqual(cleanup_threads, set(),
+                         f"module import started unexpected threads: {cleanup_threads}")
+
+    def test_run_server_starts_cleanup_scheduler(self):
+        """The runner must start a cleanup loop.  We inject a fake
+        scheduler factory and assert it was invoked with the store and
+        an interval."""
+        receiver = _load_receiver_with_store(None)
+        self.assertTrue(hasattr(receiver, "run_server"),
+                        "receiver must expose a run_server() entry point")
+        calls = {}
+
+        class _FakeServer:
+            def __init__(self, addr, handler):
+                calls["server_addr"] = addr
+                calls["server_handler"] = handler
+
+            def serve_forever(self):
+                calls["serve_forever"] = True
+
+        class _FakeScheduler:
+            def __init__(self, store, interval):
+                calls["scheduler_store"] = store
+                calls["scheduler_interval"] = interval
+
+            def start(self):
+                calls["scheduler_started"] = True
+
+            def stop(self):
+                calls["scheduler_stopped"] = True
+
+        class _FakeStore:
+            pass
+
+        fake_store = _FakeStore()
+        try:
+            receiver.run_server(
+                host="127.0.0.1",
+                port=0,
+                store=fake_store,
+                callback_key="cb-secret",
+                server_class=_FakeServer,
+                scheduler_class=_FakeScheduler,
+                cleanup_interval=123,
+            )
+        except Exception:
+            # The fake server returns immediately; that's fine.
+            pass
+        self.assertTrue(calls.get("scheduler_started"),
+                        f"run_server did not start the cleanup scheduler: {calls}")
+        self.assertIs(calls.get("scheduler_store"), fake_store)
+        self.assertEqual(calls.get("scheduler_interval"), 123)
+
+
+class ReceiverServingOnlyTests(unittest.TestCase):
+    """Regression: GET serving must NOT require /run/gewe/public_base_url.
+    A serving-only store (no public_base_url) must still serve bytes for
+    an existing object."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.callback_key = "cb-secret"
+        # Writer has a public_base_url so it can produce URLs.
+        writer = TemporaryMediaStore(
+            root=self.root,
+            public_base_url="https://public.example.com",
+            callback_key=self.callback_key,
+            ttl_seconds=60,
+            max_bytes=1024,
+        )
+        self.record = writer.put(b"hello world", filename="a.txt", content_type="text/plain")
+        # Reader/serving store has NO public_base_url.
+        self.serving_store = TemporaryMediaStore(
+            root=self.root,
+            callback_key=self.callback_key,
+            ttl_seconds=60,
+            max_bytes=1024,
+        )
+        self.receiver = _load_receiver_with_store(self.serving_store)
+        self.HandlerClass = self.receiver.make_handler(
+            store=self.serving_store, callback_key=self.callback_key
+        )
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.HandlerClass)
+        self.port = self.server.server_address[1]
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self._thread.join(timeout=2)
+        self._tmp.cleanup()
+
+    def test_get_serves_bytes_without_public_base_url(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", f"/media/{self.callback_key}/{self.record.token}")
+            resp = conn.getresponse()
+            body = resp.read()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(body, b"hello world")
+            self.assertEqual(resp.getheader("Content-Type"), "text/plain")
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

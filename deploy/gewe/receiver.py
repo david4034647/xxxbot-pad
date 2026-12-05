@@ -1,6 +1,7 @@
 import hmac
 import json
 import os
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -16,16 +17,21 @@ except ImportError:  # pragma: no cover - direct script execution
 DEFAULT_MEDIA_ROOT = "/var/lib/gewe/media"
 DEFAULT_MEDIA_TTL_SECONDS = 3600
 DEFAULT_MEDIA_MAX_BYTES = 16 * 1024 * 1024
+DEFAULT_CLEANUP_INTERVAL_SECONDS = 300
 
 
-def _build_store_from_env():
+def _build_store_from_env(*, require_public_base_url: bool = False):
     """Construct a :class:`TemporaryMediaStore` from process configuration.
 
     Only the local root, callback secret, TTL and size cap are needed to
     serve GET requests.  The public base URL is read here so that other
-    code paths that *generate* URLs share the same store instance, but a
-    missing public base URL is a hard error rather than a silent fallback
-    to ``localhost``.
+    code paths that *generate* URLs share the same store instance.
+
+    When ``require_public_base_url`` is False (the default for the
+    receiver's serving path), a missing ``/run/gewe/public_base_url`` is
+    tolerated and the store is built in serving-only mode.  Callers that
+    need URL generation should pass ``require_public_base_url=True`` to
+    get a clear error.
     """
     root = os.environ.get("GEWE_MEDIA_ROOT", DEFAULT_MEDIA_ROOT)
     ttl = float(os.environ.get("GEWE_MEDIA_TTL_SECONDS", DEFAULT_MEDIA_TTL_SECONDS))
@@ -34,10 +40,12 @@ def _build_store_from_env():
     try:
         public_base_url = secret("public_base_url")
     except OSError as exc:
-        raise RuntimeError(
-            "GeWe media store requires /run/gewe/public_base_url for URL "
-            "generation; refusing to default to localhost"
-        ) from exc
+        if require_public_base_url:
+            raise RuntimeError(
+                "GeWe media store requires /run/gewe/public_base_url for URL "
+                "generation; refusing to default to localhost"
+            ) from exc
+        public_base_url = None
     return TemporaryMediaStore(
         root=root,
         public_base_url=public_base_url,
@@ -56,7 +64,7 @@ def make_handler(*, store, callback_key):
     timing attacks.
     """
 
-    class Receiver(BaseHTTPRequestHandler):
+    class _BoundReceiver(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass  # The private callback path must stay out of access logs.
 
@@ -121,20 +129,116 @@ def make_handler(*, store, callback_key):
             self.end_headers()
             self.wfile.write(body)
 
-    return Receiver
+    return _BoundReceiver
 
 
-# Backwards-compatible module-level handler for direct script execution.
-# Built lazily so importing the module in tests does not require secrets.
-Receiver = None
+class _LazyReceiver:
+    """Backward-compatible callable that builds a bound handler on demand.
+
+    Historically ``receiver.Receiver`` was a ``BaseHTTPRequestHandler``
+    subclass that could be passed directly to ``ThreadingHTTPServer``.
+    After introducing per-instance state (store + callback key) we need a
+    way to keep that calling convention working.  ``_LazyReceiver`` is a
+    callable class (not ``None``) that, when invoked by the HTTP server
+    with the standard ``(request, client_address, server)`` arguments,
+    lazily builds the real handler on first use and delegates to it.
+
+    This means ``ThreadingHTTPServer((...), Receiver)`` continues to work
+    without callers having to know about :func:`make_handler`.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._handler_class = None
+
+    def _get_handler_class(self):
+        with self._lock:
+            if self._handler_class is None:
+                store = _build_store_from_env()
+                self._handler_class = make_handler(
+                    store=store, callback_key=secret("callback_key")
+                )
+            return self._handler_class
+
+    def __call__(self, request, client_address, server):
+        handler_class = self._get_handler_class()
+        return handler_class(request, client_address, server)
 
 
-def _build_default_handler():
-    store = _build_store_from_env()
-    return make_handler(store=store, callback_key=secret("callback_key"))
+# Backwards-compatible module-level handler.  It is a callable proxy that
+# lazily builds the real handler on first use, so importing this module
+# does not require secrets to be present.
+Receiver = _LazyReceiver()
+
+
+class CleanupScheduler:
+    """Daemon-thread scheduler that periodically calls ``store.cleanup_expired``.
+
+    The scheduler is intentionally NOT started at module import time; it
+    must be explicitly started by the runner.  The interval is injectable
+    for tests.
+    """
+
+    def __init__(self, store, interval: float = DEFAULT_CLEANUP_INTERVAL_SECONDS):
+        if interval <= 0:
+            raise ValueError("cleanup interval must be positive")
+        self._store = store
+        self._interval = float(interval)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, name="gewe-media-cleanup", daemon=True
+        )
+
+    def start(self):
+        self._thread.start()
+
+    def stop(self, timeout: float = 2.0):
+        self._stop.set()
+        self._thread.join(timeout=timeout)
+
+    def _run(self):
+        while not self._stop.wait(self._interval):
+            try:
+                self._store.cleanup_expired()
+            except Exception:
+                # Cleanup must never crash the scheduler thread.
+                pass
+
+
+def run_server(
+    *,
+    host: str = "0.0.0.0",
+    port: int = 9919,
+    store=None,
+    callback_key: str = None,
+    server_class=ThreadingHTTPServer,
+    scheduler_class=CleanupScheduler,
+    cleanup_interval: float = DEFAULT_CLEANUP_INTERVAL_SECONDS,
+):
+    """Run the GeWe receiver HTTP server with a periodic cleanup scheduler.
+
+    Dependencies are injectable for tests.  In production this function:
+      1. Builds (or accepts) a media store.
+      2. Starts a :class:`CleanupScheduler` daemon thread.
+      3. Hands a bound handler to ``server_class`` and calls
+         ``serve_forever()``.
+    """
+    if store is None:
+        store = _build_store_from_env()
+    if callback_key is None:
+        callback_key = secret("callback_key")
+    handler_class = make_handler(store=store, callback_key=callback_key)
+    scheduler = scheduler_class(store=store, interval=cleanup_interval)
+    scheduler.start()
+    try:
+        server = server_class((host, port), handler_class)
+        server.serve_forever()
+    finally:
+        stop = getattr(scheduler, "stop", None)
+        if callable(stop):
+            stop()
 
 
 if __name__ == "__main__":
     initialize()
-    handler = _build_default_handler()
-    ThreadingHTTPServer(("0.0.0.0", 9919), handler).serve_forever()
+    run_server()

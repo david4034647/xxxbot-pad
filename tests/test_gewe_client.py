@@ -84,6 +84,13 @@ class SendImageTests(unittest.TestCase):
                 asyncio.run(client.send_image_message("wxid_target", bad))
         self.assertEqual(fake.calls, [])
 
+    def test_send_image_message_rejects_http_url_with_missing_host(self):
+        client, fake = _make_client()
+        for bad in ("http://", "https://", "http:///path", "https:///path"):
+            with self.assertRaises(ValueError, msg=bad):
+                asyncio.run(client.send_image_message("wxid_target", bad))
+        self.assertEqual(fake.calls, [])
+
     def test_send_image_message_error_does_not_leak_signed_url(self):
         client, _ = _make_client()
         signed = "https://cdn.example.com/a.png?sig=SECRET_TOKEN_ABC&x=1"

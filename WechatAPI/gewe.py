@@ -13,7 +13,7 @@ def _validate_recipient(wxid):
 
 
 def _validate_http_url(url, *, field):
-    """Validate that ``url`` is an HTTP(S) URL string.
+    """Validate that ``url`` is an HTTP(S) URL string with a nonempty host.
 
     Error messages intentionally avoid echoing the URL so that signed
     query-string credentials are not leaked into logs or exception text.
@@ -23,6 +23,14 @@ def _validate_http_url(url, *, field):
     lowered = url.lower()
     if not (lowered.startswith("http://") or lowered.startswith("https://")):
         raise ValueError(f"{field} must be an HTTP(S) URL")
+    # Strip scheme and require a nonempty host before any '/', '?', or '#'.
+    if lowered.startswith("https://"):
+        rest = url[len("https://"):]
+    else:
+        rest = url[len("http://"):]
+    host = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if not host:
+        raise ValueError(f"{field} must include a host")
 
 
 def _validate_voice_duration(duration):
