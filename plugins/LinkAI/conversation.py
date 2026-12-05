@@ -64,13 +64,21 @@ class ConversationStore:
         return [dict(m) for m in conv.history]
 
     def append_success(self, key: str, user_message: str, assistant_message: str) -> None:
-        """Atomically append a successful user/assistant pair and trim oldest."""
+        """Atomically append a successful user/assistant pair and trim oldest.
+
+        Pair-safe trimming: retained history always consists of complete
+        user/assistant pairs and therefore starts with a user message.
+        When ``max_messages`` is odd, the store keeps at most
+        ``max_messages - 1`` records so a leading assistant is never left
+        behind after trimming.
+        """
         conv = self._conv(key)
         conv.history.append({"role": "user", "content": user_message})
         conv.history.append({"role": "assistant", "content": assistant_message})
-        if len(conv.history) > self._max_messages:
-            # Trim oldest records; keep newest max_messages.
-            del conv.history[: len(conv.history) - self._max_messages]
+        # Round cap down to an even number so history is always whole pairs.
+        cap = self._max_messages - (self._max_messages % 2)
+        if len(conv.history) > cap:
+            del conv.history[: len(conv.history) - cap]
 
     # ------------------------------------------------------------------
     # Token budget / request building
@@ -93,7 +101,9 @@ class ConversationStore:
         Selects as many newest records as fit within ``max_tokens`` while
         always including ``current_user_message``. The current message is
         returned alone if it alone exceeds the budget. Result is in
-        chronological order.
+        chronological order and any leading context always starts with a
+        user message (incomplete leading pairs are dropped). Returned
+        dicts are defensive copies.
         """
         current = {"role": "user", "content": current_user_message}
         conv = self._conversations.get(key)
@@ -116,7 +126,15 @@ class ConversationStore:
                 # are unlikely to be more useful than the newest ones.
                 break
         selected_reversed.reverse()
-        return selected_reversed + [current]
+        # Drop any leading assistant messages so the context starts with a
+        # complete user/assistant pair. This can happen when the budget
+        # fits an assistant but not its paired user message.
+        start = 0
+        while start < len(selected_reversed) and selected_reversed[start]["role"] == "assistant":
+            start += 1
+        selected = selected_reversed[start:]
+        # Defensive copies so callers cannot mutate internal state.
+        return [dict(m) for m in selected] + [current]
 
     # ------------------------------------------------------------------
     # Document state

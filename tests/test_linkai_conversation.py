@@ -52,6 +52,30 @@ class TestHistoryRetention(unittest.TestCase):
             ["hello-a", "reply-a"],
         )
 
+    def test_odd_max_messages_trims_to_pair_boundary(self) -> None:
+        # Pair-safe behavior: when max_messages is odd, the store keeps at
+        # most max_messages records AND the retained history always starts
+        # with a user message (a complete user/assistant pair). The store
+        # achieves this by dropping one extra oldest record when trimming
+        # would otherwise leave a leading assistant.
+        store = ConversationStore(max_messages=5, max_tokens=10_000)
+        key = "k"
+        for i in range(4):
+            store.append_success(key, f"u{i}", f"a{i}")
+
+        history = store.history(key)
+        # 4 pairs = 8 records, max_messages=5. Naive trim to 5 would leave
+        # a leading assistant; pair-safe trim keeps 4 records (2 pairs).
+        self.assertLessEqual(len(history), 5)
+        self.assertEqual(len(history) % 2, 0)
+        self.assertEqual(history[0]["role"], "user")
+        # Newest pair is preserved.
+        self.assertEqual(history[-2]["content"], "u3")
+        self.assertEqual(history[-1]["content"], "a3")
+        # Chronological roles alternate user/assistant.
+        for idx, msg in enumerate(history):
+            self.assertEqual(msg["role"], "user" if idx % 2 == 0 else "assistant")
+
 
 class TestAppendAndRequestMessages(unittest.TestCase):
     def test_append_success_adds_pair_and_request_messages_does_not_mutate(self) -> None:
@@ -74,18 +98,62 @@ class TestAppendAndRequestMessages(unittest.TestCase):
         self.assertEqual(request, [{"role": "user", "content": "hi"}])
         self.assertEqual(store.history("empty"), [])
 
-
-class TestTokenBudget(unittest.TestCase):
-    def test_budget_picks_newest_fitting_in_chronological_order(self) -> None:
-        # Budget large enough for the current message + the most recent pair,
-        # but not for older pairs.
-        store = ConversationStore(max_messages=100, max_tokens=200)
+    def test_request_messages_never_starts_with_leading_assistant(self) -> None:
+        # Regression: budget selection must drop any incomplete leading
+        # context so the returned history (excluding the current message)
+        # always starts with a user message.
+        store = ConversationStore(max_messages=100, max_tokens=10_000)
         key = "k"
-        # Use short messages so estimate_tokens is predictable.
         store.append_success(key, "u1", "a1")
         store.append_success(key, "u2", "a2")
         store.append_success(key, "u3", "a3")
 
+        # Craft a budget that fits the newest assistant + current user but
+        # not the matching user message. Without pair-aware trimming this
+        # would yield a leading assistant.
+        newest_assistant = {"role": "assistant", "content": "a3"}
+        current = {"role": "user", "content": "current"}
+        tight_budget = ConversationStore.estimate_tokens([newest_assistant, current])
+        store_tight = ConversationStore(max_messages=100, max_tokens=tight_budget)
+        store_tight.append_success(key, "u1", "a1")
+        store_tight.append_success(key, "u2", "a2")
+        store_tight.append_success(key, "u3", "a3")
+
+        request = store_tight.request_messages(key, "current")
+        # Last message is always the current user message.
+        self.assertEqual(request[-1], {"role": "user", "content": "current"})
+        # Any leading context must start with user.
+        if len(request) > 1:
+            self.assertEqual(request[0]["role"], "user")
+        # Roles alternate properly throughout.
+        for idx, msg in enumerate(request):
+            expected = "user" if idx % 2 == 0 else "assistant"
+            self.assertEqual(msg["role"], expected, f"bad role at index {idx}: {msg}")
+
+    def test_request_messages_returns_defensive_copies(self) -> None:
+        # Regression: mutating the dicts returned by request_messages must
+        # not affect internal history state.
+        store = ConversationStore(max_messages=10, max_tokens=10_000)
+        store.append_success("k", "u1", "a1")
+
+        request = store.request_messages("k", "u2")
+        # Mutate every returned dict.
+        for msg in request:
+            msg["content"] = "tampered"
+            msg["role"] = "system"
+
+        # Internal history must be unchanged.
+        self.assertEqual(
+            store.history("k"),
+            [
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "a1"},
+            ],
+        )
+
+
+class TestTokenBudget(unittest.TestCase):
+    def test_budget_picks_newest_fitting_in_chronological_order(self) -> None:
         # Craft a tight budget that fits only the newest pair + current.
         # estimate_tokens is part of the public API; we use it to compute a
         # budget that fits exactly one pair plus the current message.
@@ -96,6 +164,7 @@ class TestTokenBudget(unittest.TestCase):
                 {"role": "user", "content": "current"},
             ]
         )
+        key = "k"
         store_tight = ConversationStore(max_messages=100, max_tokens=one_pair_cost)
         store_tight.append_success(key, "u1", "a1")
         store_tight.append_success(key, "u2", "a2")
