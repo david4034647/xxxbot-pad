@@ -52,7 +52,10 @@ def normalize(event):
             if isinstance(from_user, dict):
                 from_user = from_user.get("string", "")
             content_str = msg["Content"].get("string", "")
-            msg["Content"] = {"string": f"{from_user}:\n{content_str}"}
+            # Only prepend the sender prefix if it is not already present.
+            prefix = f"{from_user}:\n"
+            if not content_str.startswith(prefix):
+                msg["Content"] = {"string": f"{prefix}{content_str}"}
     msg["MsgId"] = data.get("MsgId") or data.get("msgId") or key
     msg["NewMsgId"] = key
     msg["MsgType"] = int(kind)

@@ -109,12 +109,77 @@ V2_PRIVATE_TEXT = _v2_envelope({
 V2_GROUP_TEXT = _v2_envelope({
     "msgId": 200002,
     "newMsgId": 8449132831264840266,
-    "fromUser": {"string": GROUP_WXID},
+    "fromUser": {"string": SENDER_WXID},
     "toUser": {"string": BOT_WXID},
     "fromGroup": GROUP_WXID,
     "msgType": "TEXT",
-    "content": {"string": f"{SENDER_WXID}:\nv2 group hello"},
+    "content": {"string": "v2 group hello"},
     "createTime": 1733447060,
+    "msgSource": "<msgsource></msgsource>",
+})
+
+# v2 group text where Content already has the sender prefix (no double-prefix).
+V2_GROUP_TEXT_ALREADY_PREFIXED = _v2_envelope({
+    "msgId": 200004,
+    "newMsgId": 8449132831264840268,
+    "fromUser": {"string": SENDER_WXID},
+    "toUser": {"string": BOT_WXID},
+    "fromGroup": GROUP_WXID,
+    "msgType": "TEXT",
+    "content": {"string": f"{SENDER_WXID}:\nalready prefixed hello"},
+    "createTime": 1733447080,
+    "msgSource": "<msgsource></msgsource>",
+})
+
+# v2 group image where Content already has the sender prefix before XML.
+V2_GROUP_IMAGE_ALREADY_PREFIXED = _v2_envelope({
+    "msgId": 200005,
+    "newMsgId": 8449132831264840269,
+    "fromUser": {"string": SENDER_WXID},
+    "toUser": {"string": BOT_WXID},
+    "fromGroup": GROUP_WXID,
+    "msgType": "IMAGE",
+    "content": {"string": f"{SENDER_WXID}:\n<msg><img aeskey='k' cdnmidimgurl='u' length='100'/></msg>"},
+    "createTime": 1733447090,
+    "msgSource": "<msgsource></msgsource>",
+})
+
+# v2 group voice where Content already has the sender prefix before XML.
+V2_GROUP_VOICE_ALREADY_PREFIXED = _v2_envelope({
+    "msgId": 200006,
+    "newMsgId": 8449132831264840270,
+    "fromUser": {"string": SENDER_WXID},
+    "toUser": {"string": BOT_WXID},
+    "fromGroup": GROUP_WXID,
+    "msgType": "VOICE",
+    "content": {"string": f"{SENDER_WXID}:\n<msg><voicemsg voiceurl='u' length='100'/></msg>"},
+    "createTime": 1733447100,
+    "msgSource": "<msgsource></msgsource>",
+})
+
+# v2 group file where Content already has the sender prefix before XML.
+V2_GROUP_FILE_ALREADY_PREFIXED = _v2_envelope({
+    "msgId": 200007,
+    "newMsgId": 8449132831264840271,
+    "fromUser": {"string": SENDER_WXID},
+    "toUser": {"string": BOT_WXID},
+    "fromGroup": GROUP_WXID,
+    "msgType": "APP",
+    "content": {"string": f"{SENDER_WXID}:\n<msg><appmsg><title>report.pdf</title><type>6</type><appattach><attachid>@cdn_abc</attachid><fileext>pdf</fileext></appattach></appmsg></msg>"},
+    "createTime": 1733447110,
+    "msgSource": "<msgsource></msgsource>",
+})
+
+# v2 group link where Content already has the sender prefix before XML.
+V2_GROUP_LINK_ALREADY_PREFIXED = _v2_envelope({
+    "msgId": 200008,
+    "newMsgId": 8449132831264840272,
+    "fromUser": {"string": SENDER_WXID},
+    "toUser": {"string": BOT_WXID},
+    "fromGroup": GROUP_WXID,
+    "msgType": "LINK",
+    "content": {"string": f"{SENDER_WXID}:\n<msg><appmsg><title>Article</title><type>5</type><url>https://example.com</url></appmsg></msg>"},
+    "createTime": 1733447120,
     "msgSource": "<msgsource></msgsource>",
 })
 
@@ -415,6 +480,11 @@ ALL_VALID = [
     V1_GROUP_AT_TEXT,
     V2_PRIVATE_TEXT,
     V2_GROUP_TEXT,
+    V2_GROUP_TEXT_ALREADY_PREFIXED,
+    V2_GROUP_IMAGE_ALREADY_PREFIXED,
+    V2_GROUP_VOICE_ALREADY_PREFIXED,
+    V2_GROUP_FILE_ALREADY_PREFIXED,
+    V2_GROUP_LINK_ALREADY_PREFIXED,
     V2_BOT_SELF_GROUP_TEXT,
     V1_IMAGE,
     V2_IMAGE,

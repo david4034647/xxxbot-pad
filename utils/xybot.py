@@ -721,7 +721,7 @@ class XYBot:
 
         # 如果成功获取图片数据且有MD5值，保存到files目录
         image_data = None
-        if message["Content"] and isinstance(message["Content"], str) and message["ImageMD5"]:
+        if message["Content"] and isinstance(message["Content"], str) and message.get("ImageMD5"):
             try:
                 # 解码base64获取图片数据
                 image_data = base64.b64decode(message["Content"])

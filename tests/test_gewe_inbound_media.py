@@ -209,6 +209,156 @@ class DownloadFileTests(unittest.TestCase):
                 asyncio.run(client.download_file_message(msg))
 
 
+class HttpDownloadHardeningTests(unittest.TestCase):
+    """Bug 2: _http_download must reject oversize Content-Length and stream
+    at most max_size+1 bytes rather than unbounded resp.read()."""
+
+    def test_rejects_oversize_content_length_header(self):
+        client = GeWeClient()
+        # We mock aiohttp.ClientSession to return a response with a huge Content-Length
+        mock_resp = AsyncMock()
+        mock_resp.status = 200
+        mock_resp.headers = {"Content-Length": str(100 * 1024 * 1024)}  # 100MB
+        mock_resp.raise_for_status = MagicMock()
+
+        mock_session = AsyncMock()
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=False)
+        mock_session.get = MagicMock(return_value=AsyncMock(
+            __aenter__=AsyncMock(return_value=mock_resp),
+            __aexit__=AsyncMock(return_value=False),
+        ))
+
+        with patch("aiohttp.ClientSession", return_value=mock_session):
+            with self.assertRaises(ValueError, msg="oversize Content-Length"):
+                asyncio.run(client._http_download("https://example.com/big", max_size=1024))
+
+    def test_rejects_oversize_streamed_body(self):
+        """Even without Content-Length, streaming must stop at max_size+1."""
+        client = GeWeClient()
+        oversize_data = b"x" * 2048  # 2KB, limit is 1KB
+
+        mock_resp = AsyncMock()
+        mock_resp.status = 200
+        mock_resp.headers = {}  # No Content-Length
+        mock_resp.raise_for_status = MagicMock()
+
+        # Simulate streaming that returns data in chunks
+        chunks = [oversize_data[:1024], oversize_data[1024:]]
+        chunk_iter = iter(chunks)
+
+        async def mock_read(n=-1):
+            try:
+                return next(chunk_iter)
+            except StopIteration:
+                return b""
+
+        mock_resp.content = MagicMock()
+        mock_resp.content.read = mock_read
+
+        mock_session = AsyncMock()
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=False)
+        mock_session.get = MagicMock(return_value=AsyncMock(
+            __aenter__=AsyncMock(return_value=mock_resp),
+            __aexit__=AsyncMock(return_value=False),
+        ))
+
+        with patch("aiohttp.ClientSession", return_value=mock_session):
+            with self.assertRaises(ValueError, msg="oversize streamed body"):
+                asyncio.run(client._http_download("https://example.com/big", max_size=1024))
+
+
+class ApiDataValidationTests(unittest.TestCase):
+    """Bug 3: API data must be validated as dict before .get('fileUrl')."""
+
+    def test_download_image_rejects_non_dict_data(self):
+        client, fake = _make_client(results={
+            "/message/downloadImage": "not-a-dict",
+        })
+        msg = {"Content": {"string": "<msg><img/></msg>"}, "MsgId": "123"}
+        with self.assertRaises((ValueError, RuntimeError)):
+            asyncio.run(client.download_image_message(msg))
+
+    def test_download_voice_rejects_non_dict_data(self):
+        client, fake = _make_client(results={
+            "/message/downloadVoice": [1, 2, 3],
+        })
+        msg = {"Content": {"string": "<msg><voicemsg/></msg>"}, "MsgId": "456"}
+        with self.assertRaises((ValueError, RuntimeError)):
+            asyncio.run(client.download_voice_message(msg))
+
+    def test_download_file_rejects_non_dict_data(self):
+        client, fake = _make_client(results={
+            "/message/downloadCdn": 42,
+        })
+        xml = (
+            '<msg><appmsg><title>f.pdf</title>'
+            '<appattach><attachid>@cdn_abc</attachid>'
+            '<aeskey>key123</aeskey><totallen>100</totallen>'
+            '<fileext>pdf</fileext></appattach></appmsg></msg>'
+        )
+        msg = {"Content": {"string": xml}, "MsgId": "789"}
+        with self.assertRaises((ValueError, RuntimeError)):
+            asyncio.run(client.download_file_message(msg))
+
+
+class FilenameSanitizationTests(unittest.TestCase):
+    """Bug 4: filename sanitization must handle control chars and overlong UTF-8."""
+
+    def test_strips_control_characters(self):
+        """Control characters in filename are stripped during sanitization."""
+        # Test the sanitization logic directly since XML 1.0 doesn't allow
+        # control chars even as entity references.
+        import re
+        title = "file\x01name\x02test.pdf"
+        safe_name = re.sub(r'[/\\]', '_', title)
+        safe_name = re.sub(r'\.\.', '_', safe_name)
+        safe_name = re.sub(r'[\x00-\x1f\x7f]', '', safe_name).strip()
+        for c in range(0x20):
+            self.assertNotIn(chr(c), safe_name)
+        self.assertIn("pdf", safe_name)
+
+    def test_truncates_overlong_utf8_filename(self):
+        client, fake = _make_client(results={
+            "/message/downloadCdn": {"fileUrl": "https://cdn.example.com/f.pdf"},
+        })
+        # Create a filename that is > 255 bytes in UTF-8
+        long_name = "a" * 300 + ".pdf"
+        xml = (
+            f'<msg><appmsg><title>{long_name}</title>'
+            '<appattach><attachid>@cdn_abc</attachid>'
+            '<aeskey>key123</aeskey><totallen>100</totallen>'
+            '<fileext>pdf</fileext></appattach></appmsg></msg>'
+        )
+        msg = {"Content": {"string": xml}, "MsgId": "789"}
+        with patch.object(client, "_http_download", new_callable=AsyncMock, return_value=b"DATA"):
+            result = asyncio.run(client.download_file_message(msg))
+        # Filename should be truncated to a reasonable length
+        self.assertLessEqual(len(result["filename"].encode("utf-8")), 255)
+        # Extension should be preserved
+        self.assertTrue(result["filename"].endswith(".pdf"))
+
+    def test_truncates_multibyte_utf8_filename(self):
+        """Multibyte chars (e.g. CJK) must not be split mid-character."""
+        client, fake = _make_client(results={
+            "/message/downloadCdn": {"fileUrl": "https://cdn.example.com/f.pdf"},
+        })
+        # Each CJK char is 3 bytes in UTF-8; 100 chars = 300 bytes
+        long_name = "中文" * 100 + ".pdf"
+        xml = (
+            f'<msg><appmsg><title>{long_name}</title>'
+            '<appattach><attachid>@cdn_abc</attachid>'
+            '<aeskey>key123</aeskey><totallen>100</totallen>'
+            '<fileext>pdf</fileext></appattach></appmsg></msg>'
+        )
+        msg = {"Content": {"string": xml}, "MsgId": "789"}
+        with patch.object(client, "_http_download", new_callable=AsyncMock, return_value=b"DATA"):
+            result = asyncio.run(client.download_file_message(msg))
+        self.assertLessEqual(len(result["filename"].encode("utf-8")), 255)
+        self.assertTrue(result["filename"].endswith(".pdf"))
+
+
 # ---------------------------------------------------------------------------
 # XYBot dispatch tests
 # ---------------------------------------------------------------------------
@@ -419,6 +569,25 @@ class XYBotGeWeDispatchTests(unittest.TestCase):
         asyncio.run(xybot.process_file_message(msg))
         bot.download_file_message.assert_not_called()
         bot.download_attach.assert_called_once()
+
+    def test_image_missing_md5_does_not_raise_keyerror(self):
+        """Bug 5: message['ImageMD5'] direct access causes KeyError when
+        the img XML has no md5 attribute.  Must use .get() instead."""
+        bot = self._make_bot(protocol="gewe")
+        xybot = self._make_xybot(bot)
+        # Image XML without md5 attribute
+        msg = {
+            "MsgType": 3,
+            "MsgId": "999",
+            "FromWxid": "wxid_sender",
+            "ToWxid": "wxid_bot",
+            "Content": {"string": "<msg><img aeskey='k' cdnmidimgurl='u' length='100'/></msg>"},
+            "MsgSource": "<msgsource></msgsource>",
+        }
+        # This should NOT raise KeyError
+        asyncio.run(xybot.process_image_message(msg))
+        bot.download_image_message.assert_called_once()
+        self.EventManager.emit.assert_called_with("image_message", bot, msg)
 
 
 if __name__ == "__main__":

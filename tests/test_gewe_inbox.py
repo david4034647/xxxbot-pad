@@ -109,6 +109,60 @@ class TextNormalizationTests(unittest.TestCase):
         self.assertEqual(msg["FromUserName"]["string"], fx.GROUP_WXID)
 
 
+class GroupPrefixDeduplicationTests(unittest.TestCase):
+    """Bug: v2 fromGroup Content may already begin with the exact
+    f'{fromUser}:\\n' sender prefix.  Normalize must not prepend it again."""
+
+    def test_group_text_already_prefixed_not_doubled(self):
+        _, msg = normalize(fx.V2_GROUP_TEXT_ALREADY_PREFIXED)
+        content = msg["Content"]["string"]
+        # Must contain exactly one occurrence of the sender prefix
+        prefix = f"{fx.SENDER_WXID}:\n"
+        self.assertTrue(content.startswith(prefix))
+        self.assertNotIn(prefix + prefix, content)
+        # The actual text after the prefix should be intact
+        self.assertIn("already prefixed hello", content)
+
+    def test_group_text_without_prefix_gets_prefix(self):
+        _, msg = normalize(fx.V2_GROUP_TEXT)
+        content = msg["Content"]["string"]
+        prefix = f"{fx.SENDER_WXID}:\n"
+        self.assertTrue(content.startswith(prefix))
+
+    def test_group_image_already_prefixed_not_doubled(self):
+        _, msg = normalize(fx.V2_GROUP_IMAGE_ALREADY_PREFIXED)
+        content = msg["Content"]["string"]
+        prefix = f"{fx.SENDER_WXID}:\n"
+        self.assertTrue(content.startswith(prefix))
+        self.assertNotIn(prefix + prefix, content)
+        # XML must be parseable after the prefix
+        self.assertIn("<img", content)
+
+    def test_group_voice_already_prefixed_not_doubled(self):
+        _, msg = normalize(fx.V2_GROUP_VOICE_ALREADY_PREFIXED)
+        content = msg["Content"]["string"]
+        prefix = f"{fx.SENDER_WXID}:\n"
+        self.assertTrue(content.startswith(prefix))
+        self.assertNotIn(prefix + prefix, content)
+        self.assertIn("<voicemsg", content)
+
+    def test_group_file_already_prefixed_not_doubled(self):
+        _, msg = normalize(fx.V2_GROUP_FILE_ALREADY_PREFIXED)
+        content = msg["Content"]["string"]
+        prefix = f"{fx.SENDER_WXID}:\n"
+        self.assertTrue(content.startswith(prefix))
+        self.assertNotIn(prefix + prefix, content)
+        self.assertIn("<appmsg>", content)
+
+    def test_group_link_already_prefixed_not_doubled(self):
+        _, msg = normalize(fx.V2_GROUP_LINK_ALREADY_PREFIXED)
+        content = msg["Content"]["string"]
+        prefix = f"{fx.SENDER_WXID}:\n"
+        self.assertTrue(content.startswith(prefix))
+        self.assertNotIn(prefix + prefix, content)
+        self.assertIn("<appmsg>", content)
+
+
 class ImageNormalizationTests(unittest.TestCase):
     def test_v1_image_type(self):
         _, msg = normalize(fx.V1_IMAGE)

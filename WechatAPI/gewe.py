@@ -156,13 +156,38 @@ class GeWeClient:
         return file_url
 
     async def _http_download(self, url, *, timeout=30, max_size=50 * 1024 * 1024):
-        """Download bytes from *url* with explicit timeout and size limit."""
+        """Download bytes from *url* with explicit timeout and size limit.
+
+        Rejects responses whose Content-Length exceeds *max_size* before
+        reading the body.  When Content-Length is absent, streams at most
+        *max_size* + 1 bytes to detect oversize payloads.
+        """
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
             async with session.get(url) as resp:
                 resp.raise_for_status()
-                data = await resp.read()
-        if len(data) > max_size:
-            raise ValueError(f"Downloaded content exceeds {max_size} bytes")
+                # Reject oversize Content-Length before reading body.
+                cl = resp.headers.get("Content-Length")
+                if cl is not None:
+                    try:
+                        if int(cl) > max_size:
+                            raise ValueError(
+                                f"Content-Length {cl} exceeds {max_size} bytes"
+                            )
+                    except (TypeError, ValueError) as exc:
+                        if "exceeds" in str(exc):
+                            raise
+                        # Non-numeric Content-Length: fall through to streamed read.
+                # Stream at most max_size + 1 bytes.
+                chunks = []
+                downloaded = 0
+                async for chunk in resp.content.iter_any():
+                    chunks.append(chunk)
+                    downloaded += len(chunk)
+                    if downloaded > max_size:
+                        raise ValueError(
+                            f"Downloaded content exceeds {max_size} bytes"
+                        )
+                data = b"".join(chunks)
         if not data:
             raise ValueError("Downloaded content is empty")
         return data
@@ -174,6 +199,13 @@ class GeWeClient:
         if isinstance(content, dict):
             return content.get("string", "")
         return str(content) if content else ""
+
+    @staticmethod
+    def _require_dict(data, *, context="API response"):
+        """Validate that *data* is a dict, raising ValueError if not."""
+        if not isinstance(data, dict):
+            raise ValueError(f"{context} must be a dict, got {type(data).__name__}")
+        return data
 
     async def download_image_message(self, message):
         """Download image bytes for a GeWe image message.
@@ -190,12 +222,13 @@ class GeWeClient:
             data = await self.request("/message/downloadImage", xml=xml, type=1)
         except Exception:
             logger.debug("HD image download failed, trying normal quality")
-        if not data or not data.get("fileUrl"):
+        if not isinstance(data, dict) or not data.get("fileUrl"):
             try:
                 data = await self.request("/message/downloadImage", xml=xml, type=2)
             except Exception as exc:
                 raise RuntimeError("Image download failed for both HD and normal") from exc
-        if not data or not data.get("fileUrl"):
+        self._require_dict(data, context="Image download response")
+        if not data.get("fileUrl"):
             raise RuntimeError("Image download returned no fileUrl")
 
         url = self._resolve_url(data["fileUrl"], self._download_base)
@@ -223,7 +256,8 @@ class GeWeClient:
             raise ValueError("Voice message has no XML content")
         msg_id = message.get("MsgId", "")
         data = await self.request("/message/downloadVoice", xml=xml, msgId=str(msg_id))
-        if not data or not data.get("fileUrl"):
+        self._require_dict(data, context="Voice download response")
+        if not data.get("fileUrl"):
             raise RuntimeError("Voice download returned no fileUrl")
         url = self._resolve_url(data["fileUrl"], self._download_base)
         return await self._http_download(url)
@@ -250,11 +284,41 @@ class GeWeClient:
         except Exception as exc:
             raise ValueError("Cannot parse file message XML") from exc
 
-        # Sanitize filename: strip path separators and traversal
+        # Sanitize filename: strip path separators, traversal, control chars,
+        # and truncate overlong UTF-8 names while preserving the extension.
         safe_name = re.sub(r'[/\\]', '_', title)
-        safe_name = re.sub(r'\.\.', '_', safe_name).strip()
+        safe_name = re.sub(r'\.\.', '_', safe_name)
+        # Strip control characters (0x00-0x1F, 0x7F).
+        safe_name = re.sub(r'[\x00-\x1f\x7f]', '', safe_name).strip()
         if not safe_name:
             safe_name = f"file.{file_ext}" if file_ext else "file"
+        # Truncate to 255 bytes UTF-8, preserving extension.
+        ext_suffix = f".{file_ext}" if file_ext else ""
+        max_bytes = 255
+        encoded = safe_name.encode("utf-8")
+        if len(encoded) > max_bytes:
+            ext_bytes = ext_suffix.encode("utf-8")
+            stem_budget = max_bytes - len(ext_bytes)
+            if stem_budget < 1:
+                stem_budget = max_bytes
+                ext_suffix = ""
+                ext_bytes = b""
+            # Truncate stem without splitting multibyte chars.
+            stem = safe_name[:len(safe_name) - len(ext_suffix)] if ext_suffix and safe_name.endswith(ext_suffix) else safe_name
+            stem_encoded = stem.encode("utf-8")
+            if len(stem_encoded) > stem_budget:
+                stem_encoded = stem_encoded[:stem_budget]
+                # Back off to avoid splitting a multibyte character.
+                while stem_encoded and (stem_encoded[-1] & 0xC0) == 0x80:
+                    stem_encoded = stem_encoded[:-1]
+                # Also check if we're mid-character (lead byte without continuation).
+                if stem_encoded:
+                    last = stem_encoded[-1]
+                    if last >= 0xC0:
+                        # Lead byte of a multibyte char that got truncated.
+                        stem_encoded = stem_encoded[:-1]
+                stem = stem_encoded.decode("utf-8", errors="ignore")
+            safe_name = stem + ext_suffix
 
         data = await self.request(
             "/message/downloadCdn",
@@ -264,7 +328,8 @@ class GeWeClient:
             type="file",
             suffix=file_ext,
         )
-        if not data or not data.get("fileUrl"):
+        self._require_dict(data, context="File download response")
+        if not data.get("fileUrl"):
             raise RuntimeError("File download returned no fileUrl")
         url = self._resolve_url(data["fileUrl"], self._download_base)
         content = await self._http_download(url)
