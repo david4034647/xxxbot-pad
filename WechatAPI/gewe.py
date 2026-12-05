@@ -7,6 +7,32 @@ from loguru import logger
 from deploy.gewe.inbox import connect, secret
 
 
+def _validate_recipient(wxid):
+    if not isinstance(wxid, str) or not wxid.strip():
+        raise ValueError("recipient wxid must be a nonempty string")
+
+
+def _validate_http_url(url, *, field):
+    """Validate that ``url`` is an HTTP(S) URL string.
+
+    Error messages intentionally avoid echoing the URL so that signed
+    query-string credentials are not leaked into logs or exception text.
+    """
+    if not isinstance(url, str) or not url:
+        raise ValueError(f"{field} must be a nonempty HTTP(S) URL string")
+    lowered = url.lower()
+    if not (lowered.startswith("http://") or lowered.startswith("https://")):
+        raise ValueError(f"{field} must be an HTTP(S) URL")
+
+
+def _validate_voice_duration(duration):
+    # bool is a subclass of int; reject it explicitly.
+    if isinstance(duration, bool) or not isinstance(duration, int):
+        raise ValueError("voice_duration must be an integer number of milliseconds")
+    if duration < 0:
+        raise ValueError("voice_duration must be nonnegative")
+
+
 class GeWeClient:
     """GeWe client — SaaS (api.geweapi.com) or self-hosted, per /run/gewe/base_url."""
     protocol = "gewe"
@@ -48,6 +74,54 @@ class GeWeClient:
 
     async def send_at_message(self, wxid, content, at):
         return await self.send_text_message(wxid, content, at)
+
+    async def send_image_message(self, wxid, image):
+        """Send an image message.
+
+        ``image`` must be an HTTP(S) URL string.  Returns the ``data``
+        dict from the GeWe API (typically ``msgId``/``createTime``/
+        ``newMsgId``).
+        """
+        _validate_recipient(wxid)
+        _validate_http_url(image, field="image")
+        return await self.request("/message/postImage", toWxid=wxid, imgUrl=image)
+
+    async def send_file_message(self, wxid, file_url, file_name):
+        """Send a file attachment by URL.  Returns the API ``data`` dict."""
+        _validate_recipient(wxid)
+        _validate_http_url(file_url, field="file_url")
+        if not isinstance(file_name, str) or not file_name:
+            raise ValueError("file_name must be a nonempty string")
+        return await self.request(
+            "/message/postFile", toWxid=wxid, fileUrl=file_url, fileName=file_name
+        )
+
+    async def send_voice_message(self, wxid, voice_url, voice_duration):
+        """Send a voice message.  ``voice_duration`` is integer milliseconds."""
+        _validate_recipient(wxid)
+        _validate_http_url(voice_url, field="voice_url")
+        _validate_voice_duration(voice_duration)
+        return await self.request(
+            "/message/postVoice",
+            toWxid=wxid,
+            voiceUrl=voice_url,
+            voiceDuration=voice_duration,
+        )
+
+    async def send_link_message(self, wxid, url, title="", description="", thumb_url=""):
+        """Send a link/card message.  Returns the API ``data`` dict."""
+        _validate_recipient(wxid)
+        _validate_http_url(url, field="url")
+        if thumb_url:
+            _validate_http_url(thumb_url, field="thumb_url")
+        return await self.request(
+            "/message/postLink",
+            toWxid=wxid,
+            title=title or "",
+            desc=description or "",
+            linkUrl=url,
+            thumbUrl=thumb_url or "",
+        )
 
     async def get_contract_list(self, wx_seq=0, chatroom_seq=0):
         result = await self.request("/contacts/fetchContactsList")
