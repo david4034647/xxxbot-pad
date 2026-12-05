@@ -17,6 +17,7 @@ from typing import Any
 from plugins.LinkAI.client import ChatResult
 from plugins.LinkAI.media import (
     Attachment,
+    MediaDispatchError,
     MediaDispatcher,
     PreparedReply,
     extract_reply,
@@ -232,6 +233,83 @@ class ExtractReplyTests(unittest.TestCase):
         self.assertEqual(reply.attachments[0].kind, "file")
         self.assertLessEqual(len(reply.attachments[0].name), 128)
 
+    # C1: nested clickable thumbnail [![alt](thumb)](page)
+    def test_nested_clickable_thumbnail_produces_image_and_link(self):
+        result = ChatResult(
+            text="[![alt](https://x/thumb.png)](https://x/page)"
+        )
+        reply = extract_reply(result)
+        kinds = sorted(a.kind for a in reply.attachments)
+        self.assertEqual(kinds, ["image", "link"])
+        urls = {a.kind: a.url for a in reply.attachments}
+        self.assertEqual(urls["image"], "https://x/thumb.png")
+        self.assertEqual(urls["link"], "https://x/page")
+        # No broken markdown left in text.
+        self.assertNotIn("[", reply.text)
+        self.assertNotIn("](", reply.text)
+        self.assertNotIn("https://x/thumb.png", reply.text)
+        self.assertNotIn("https://x/page", reply.text)
+
+    def test_nested_clickable_thumbnail_with_surrounding_prose(self):
+        result = ChatResult(
+            text="before [![alt](https://x/t.png)](https://x/p) after"
+        )
+        reply = extract_reply(result)
+        self.assertIn("before", reply.text)
+        self.assertIn("after", reply.text)
+        self.assertNotIn("[", reply.text)
+
+    # C2: balanced parens in URL
+    def test_url_with_balanced_parens_preserved(self):
+        result = ChatResult(
+            text="[wiki](https://en.wikipedia.org/wiki/Foo_(bar))"
+        )
+        reply = extract_reply(result)
+        self.assertEqual(len(reply.attachments), 1)
+        self.assertEqual(
+            reply.attachments[0].url,
+            "https://en.wikipedia.org/wiki/Foo_(bar)",
+        )
+        # No trailing ')' left in text.
+        self.assertNotIn(")", reply.text)
+
+    def test_url_with_nested_balanced_parens(self):
+        result = ChatResult(
+            text="[w](https://x/wiki/A_(b_(c)))"
+        )
+        reply = extract_reply(result)
+        self.assertEqual(
+            reply.attachments[0].url, "https://x/wiki/A_(b_(c))"
+        )
+
+    # I1: optional markdown link titles
+    def test_link_with_double_quoted_title(self):
+        result = ChatResult(
+            text='[doc](https://x/doc.pdf "My Doc")'
+        )
+        reply = extract_reply(result)
+        self.assertEqual(len(reply.attachments), 1)
+        self.assertEqual(reply.attachments[0].kind, "file")
+        self.assertEqual(reply.attachments[0].url, "https://x/doc.pdf")
+
+    def test_link_with_single_quoted_title(self):
+        result = ChatResult(
+            text="[page](https://x/page 'Title')"
+        )
+        reply = extract_reply(result)
+        self.assertEqual(len(reply.attachments), 1)
+        self.assertEqual(reply.attachments[0].kind, "link")
+        self.assertEqual(reply.attachments[0].url, "https://x/page")
+
+    def test_image_with_title(self):
+        result = ChatResult(
+            text='![alt](https://x/pic.png "Caption")'
+        )
+        reply = extract_reply(result)
+        self.assertEqual(len(reply.attachments), 1)
+        self.assertEqual(reply.attachments[0].kind, "image")
+        self.assertEqual(reply.attachments[0].url, "https://x/pic.png")
+
 
 class ImmutabilityTests(unittest.TestCase):
     def test_prepared_reply_is_frozen(self):
@@ -420,7 +498,7 @@ class DispatcherAttachmentTests(unittest.IsolatedAsyncioTestCase):
             text="",
             attachments=[Attachment(kind="image", url="https://x/img.png")],
         )
-        with self.assertRaises(Exception):
+        with self.assertRaises(MediaDispatchError):
             await d.dispatch(msg, reply)
 
 
@@ -451,6 +529,54 @@ class DispatcherVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(voices[0][1], ("wxid_peer", "https://cdn.example/voice1", 1234))
         # No duplicate full text sent
         self.assertEqual(bot.calls_named("text"), [])
+
+    async def test_voice_store_put_runs_in_thread(self):
+        """I2: synchronous store.put must not run on the event loop thread."""
+        import threading
+
+        loop_thread = threading.get_ident()
+        put_threads: list[int] = []
+
+        class ThreadTrackingStore(FakeMediaStore):
+            def put(self, data, *, filename, content_type):
+                put_threads.append(threading.get_ident())
+                return super().put(data, filename=filename, content_type=content_type)
+
+        bot = FakeBot()
+        store = ThreadTrackingStore(url="https://cdn.example/voice1")
+        d = MediaDispatcher(
+            bot=bot,
+            linkai=FakeLinkAIClient(audio=b"MP3"),
+            media_store=store,
+            converter=fake_converter,
+        )
+        msg = FakeMessage(IsGroup=False, FromWxid="wxid_peer", MsgType=34)
+        reply = PreparedReply(text="hi", attachments=[])
+        await d.dispatch(msg, reply)
+        self.assertEqual(len(put_threads), 1)
+        self.assertNotEqual(
+            put_threads[0], loop_thread,
+            "store.put must run in a worker thread, not the event loop",
+        )
+        # Voice still sent successfully.
+        self.assertEqual(len(bot.calls_named("voice")), 1)
+
+    async def test_voice_store_put_thread_failure_falls_back(self):
+        """I2: errors raised inside the threaded put still fall back to text."""
+        bot = FakeBot()
+        store = FakeMediaStore()
+        store.fail = True
+        d = MediaDispatcher(
+            bot=bot,
+            linkai=FakeLinkAIClient(audio=b"MP3"),
+            media_store=store,
+            converter=fake_converter,
+        )
+        msg = FakeMessage(IsGroup=False, FromWxid="wxid_peer", MsgType=34)
+        reply = PreparedReply(text="hi", attachments=[])
+        await d.dispatch(msg, reply)
+        self.assertEqual(bot.calls_named("voice"), [])
+        self.assertEqual(len(bot.calls_named("text")), 1)
 
     async def test_voice_synthesis_failure_falls_back_to_text(self):
         bot = FakeBot()

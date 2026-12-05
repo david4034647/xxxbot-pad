@@ -14,7 +14,7 @@ import asyncio
 import io
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
 from loguru import logger
@@ -62,10 +62,149 @@ class PreparedReply:
 # ---------------------------------------------------------------------------
 
 
-# Conservative Markdown image / link pattern.  We do not try to handle
-# nested brackets or parens; malformed input simply does not match.
-_MD_IMAGE_RE = re.compile(r"!\[([^\]\n]{0,200})\]\(([^)\s]{1,2000})\)")
-_MD_LINK_RE = re.compile(r"(?<!!)\[([^\]\n]{1,200})\]\(([^)\s]{1,2000})\)")
+# Conservative bound on a single Markdown destination (URL + optional title).
+# Prevents pathological inputs from causing unbounded scanning.
+_MAX_DESTINATION = 2000
+_MAX_LABEL = 200
+
+
+def _scan_link_destination(text: str, start: int) -> tuple[str, int] | None:
+    """Scan a Markdown link destination starting at ``text[start] == '('``.
+
+    Returns ``(url, end_index)`` where ``end_index`` is the index just past
+    the closing ``)``.  Handles balanced parentheses inside the URL and an
+    optional title in single or double quotes.  Returns ``None`` on malformed
+    input or if the destination exceeds ``_MAX_DESTINATION`` characters.
+    """
+    if start >= len(text) or text[start] != "(":
+        return None
+    i = start + 1
+    n = len(text)
+    depth = 1
+    closed = False
+    url_chars: list[str] = []
+    # Scan URL portion (up to whitespace at depth 1, or closing paren).
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+            url_chars.append(ch)
+            i += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                i += 1
+                closed = True
+                break
+            url_chars.append(ch)
+            i += 1
+        elif ch in " \t\n" and depth == 1:
+            # Possible title follows.
+            break
+        else:
+            url_chars.append(ch)
+            i += 1
+        if len(url_chars) > _MAX_DESTINATION:
+            return None
+    url = "".join(url_chars).strip()
+    if closed:
+        return (url, i)
+    # Skip whitespace.
+    while i < n and text[i] in " \t\n":
+        i += 1
+    # Optional title.
+    if i < n and text[i] in "\"'":
+        quote = text[i]
+        i += 1
+        title_chars: list[str] = []
+        while i < n and text[i] != quote:
+            title_chars.append(text[i])
+            i += 1
+            if len(title_chars) > _MAX_DESTINATION:
+                return None
+        if i >= n:
+            return None  # unterminated title
+        i += 1  # skip closing quote
+        while i < n and text[i] in " \t\n":
+            i += 1
+    if i < n and text[i] == ")":
+        i += 1
+        return (url, i)
+    return None
+
+
+def _find_markdown_constructs(text: str) -> list[tuple[int, int, str, str, str, bool]]:
+    """Find Markdown images/links in ``text``.
+
+    Returns a list of ``(start, end, label, url, kind_hint, is_image)`` tuples
+    where ``kind_hint`` is the raw label text.  Handles nested clickable
+    thumbnails of the form ``[![alt](thumb)](page)`` by returning both the
+    inner image and the outer link.
+    """
+    results: list[tuple[int, int, str, str, str, bool]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        # Nested clickable thumbnail: [![alt](thumb)](page)
+        if text.startswith("[![", i):
+            inner = _find_single_image(text, i + 1)
+            if inner is not None:
+                img_start, img_end, img_label, img_url = inner
+                if img_end < n and text[img_end] == "]" and img_end + 1 < n and text[img_end + 1] == "(":
+                    dest = _scan_link_destination(text, img_end + 1)
+                    if dest is not None:
+                        outer_url, outer_end = dest
+                        # Emit inner image.
+                        results.append((img_start, img_end, img_label, img_url, img_label, True))
+                        # Emit outer link spanning the whole construct.
+                        results.append((i, outer_end, img_label, outer_url, img_label, False))
+                        i = outer_end
+                        continue
+        # Standalone image: ![alt](url)
+        if text.startswith("![", i):
+            single = _find_single_image(text, i)
+            if single is not None:
+                results.append((*single, single[2], True))
+                i = single[1]
+                continue
+        # Standalone link: [label](url)
+        if text[i] == "[" and not text.startswith("[![", i):
+            # Find closing ']'.
+            close = text.find("]", i + 1, i + 1 + _MAX_LABEL + 1)
+            if close != -1 and close + 1 < n and text[close + 1] == "(":
+                label = text[i + 1 : close]
+                # Skip if label contains '[' or '!' (likely nested/malformed).
+                if "[" not in label and "\n" not in label:
+                    dest = _scan_link_destination(text, close + 1)
+                    if dest is not None:
+                        url, end = dest
+                        results.append((i, end, label, url, label, False))
+                        i = end
+                        continue
+        i += 1
+    return results
+
+
+def _find_single_image(text: str, start: int) -> tuple[int, int, str, str] | None:
+    """Find a single ``![alt](url)`` starting at ``start`` (which points at '!')."""
+    n = len(text)
+    if start >= n or text[start] != "!":
+        return None
+    if start + 1 >= n or text[start + 1] != "[":
+        return None
+    close = text.find("]", start + 2, start + 2 + _MAX_LABEL + 1)
+    if close == -1:
+        return None
+    if close + 1 >= n or text[close + 1] != "(":
+        return None
+    label = text[start + 2 : close]
+    if "[" in label or "\n" in label:
+        return None
+    dest = _scan_link_destination(text, close + 1)
+    if dest is None:
+        return None
+    url, end = dest
+    return (start, end, label, url)
 
 # Extensions we treat as downloadable files (documents / archives / audio).
 _FILE_EXTENSIONS = {
@@ -156,38 +295,53 @@ def extract_reply(result: ChatResult) -> PreparedReply:
     Markdown links with recognized file extensions become file attachments.
     Other Markdown links become link attachments.  Plain URLs in prose are
     left alone.  Unsafe/non-HTTP schemes and malformed Markdown are ignored.
+
+    Supports nested clickable thumbnails ``[![alt](thumb)](page)`` which
+    produce both an image and a link attachment, balanced parentheses in
+    URLs, and optional Markdown link titles.
     """
     text = result.text or ""
     seen_urls: set[str] = set()
     attachments: list[Attachment] = []
 
-    # 1. Markdown images first (so we can remove them from text).
-    def _image_sub(match: re.Match) -> str:
-        url = match.group(2).strip()
-        if not _is_safe_http_url(url):
-            return match.group(0)
-        if url not in seen_urls:
-            seen_urls.add(url)
-            attachments.append(
-                Attachment(
-                    kind="image",
-                    url=url,
-                    name=_filename_from_url(url, ".png"),
-                )
-            )
-        return ""
+    constructs = _find_markdown_constructs(text)
 
-    text = _MD_IMAGE_RE.sub(_image_sub, text)
+    # Build the cleaned text by replacing constructs with their label (or
+    # empty string for images).  Process from end to start so indices stay
+    # valid.  Skip constructs strictly contained within another construct's
+    # span (e.g. the inner image of a nested clickable thumbnail) so the
+    # outer replacement is not corrupted.
+    cleaned = text
+    spans = [(c[0], c[1]) for c in constructs]
 
-    # 2. Markdown links.
-    def _link_sub(match: re.Match) -> str:
-        label = match.group(1).strip()
-        url = match.group(2).strip()
+    def _is_inner(idx: int) -> bool:
+        s, e = spans[idx]
+        for j, (os, oe) in enumerate(spans):
+            if j != idx and os <= s and e <= oe and (os, oe) != (s, e):
+                return True
+        return False
+
+    indexed = list(enumerate(constructs))
+    for idx, (start, end, label, url, _hint, is_image) in sorted(
+        indexed, key=lambda p: p[1][0], reverse=True
+    ):
+        if _is_inner(idx):
+            continue
         if not _is_safe_http_url(url):
-            return match.group(0)
-        kind = _classify_url(url)
-        if kind == "image":
-            # Treat as image attachment.
+            # Leave the original text alone for unsafe schemes.
+            continue
+        if is_image:
+            replacement = ""
+        else:
+            # For links, keep the label as readable prose.
+            replacement = label
+        cleaned = cleaned[:start] + replacement + cleaned[end:]
+
+    # Now collect attachments in original order.
+    for start, end, label, url, _hint, is_image in constructs:
+        if not _is_safe_http_url(url):
+            continue
+        if is_image:
             if url not in seen_urls:
                 seen_urls.add(url)
                 attachments.append(
@@ -197,8 +351,19 @@ def extract_reply(result: ChatResult) -> PreparedReply:
                         name=_filename_from_url(url, ".png"),
                     )
                 )
-            return ""
-        if kind == "file":
+            continue
+        kind = _classify_url(url)
+        if kind == "image":
+            if url not in seen_urls:
+                seen_urls.add(url)
+                attachments.append(
+                    Attachment(
+                        kind="image",
+                        url=url,
+                        name=_filename_from_url(url, ".png"),
+                    )
+                )
+        elif kind == "file":
             if url not in seen_urls:
                 seen_urls.add(url)
                 attachments.append(
@@ -209,19 +374,14 @@ def extract_reply(result: ChatResult) -> PreparedReply:
                         title=label,
                     )
                 )
-            return ""
-        # Plain link -> link attachment.
-        if url not in seen_urls:
-            seen_urls.add(url)
-            attachments.append(
-                Attachment(kind="link", url=url, title=label)
-            )
-        # Replace the markdown link with its label so prose still reads.
-        return label
+        else:
+            if url not in seen_urls:
+                seen_urls.add(url)
+                attachments.append(
+                    Attachment(kind="link", url=url, title=label)
+                )
 
-    text = _MD_LINK_RE.sub(_link_sub, text)
-
-    # 3. image_urls from the API.
+    # image_urls from the API.
     for url in result.image_urls or []:
         if not isinstance(url, str):
             continue
@@ -239,7 +399,7 @@ def extract_reply(result: ChatResult) -> PreparedReply:
         )
 
     # Tidy up whitespace left by removed markdown.
-    cleaned_text = re.sub(r"[ \t]+\n", "\n", text)
+    cleaned_text = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned_text = re.sub(r"\n{3,}", "\n\n", cleaned_text)
     cleaned_text = re.sub(r"[ \t]{2,}", " ", cleaned_text)
     cleaned_text = cleaned_text.strip()
@@ -467,21 +627,12 @@ class MediaDispatcher:
 
         # 4. Aggregate failure detection.
         attempted_text = bool(text)
-        attempted_voice = is_voice_in and bool(text)
         attempted_attachments = len(attachments)
         any_attempt = attempted_text or attempted_attachments > 0
 
-        # If nothing succeeded and we tried something, raise.
-        # Success signals: voice_sent, text_sent, or any attachment sent.
-        # We don't track per-attachment success here (fallback counts as
-        # delivery), so we only raise when *every* attempt raised.
+        # If nothing succeeded and we tried something, raise.  A successful
+        # fallback text send counts as delivery for that attachment.
         if any_attempt and errors and not (voice_sent or text_sent):
-            # Check if every attachment also failed (no successful fallback).
-            # Heuristic: if errors include fallback failures for all
-            # attachments and text also failed, raise.
-            # To keep this simple and predictable: if text was attempted
-            # and failed AND every attachment produced a fallback failure,
-            # raise.
             fallback_failures = sum(
                 1 for e in errors if e.startswith("fallback:")
             )
@@ -601,7 +752,8 @@ class MediaDispatcher:
             errors.append("convert: empty silk or non-positive duration")
             return False
         try:
-            record = self._store.put(
+            record = await asyncio.to_thread(
+                self._store.put,
                 silk_bytes,
                 filename="voice.silk",
                 content_type="audio/silk",
