@@ -1,5 +1,8 @@
 import asyncio
+import base64
 import json
+import re
+import xml.etree.ElementTree as ET
 
 import aiohttp
 from loguru import logger
@@ -130,6 +133,167 @@ class GeWeClient:
             linkUrl=url,
             thumbUrl=thumb_url or "",
         )
+
+    # ------------------------------------------------------------------
+    # Inbound media download helpers
+    # ------------------------------------------------------------------
+
+    @property
+    def _download_base(self):
+        """Optional base URL for resolving relative download paths."""
+        try:
+            return secret("download_url").rstrip("/")
+        except OSError:
+            return ""
+
+    @staticmethod
+    def _resolve_url(file_url, base=""):
+        """Resolve *file_url* against *base* when it is relative."""
+        if file_url.startswith("http://") or file_url.startswith("https://"):
+            return file_url
+        if base:
+            return base + "/" + file_url.lstrip("/")
+        return file_url
+
+    async def _http_download(self, url, *, timeout=30, max_size=50 * 1024 * 1024):
+        """Download bytes from *url* with explicit timeout and size limit."""
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
+            async with session.get(url) as resp:
+                resp.raise_for_status()
+                data = await resp.read()
+        if len(data) > max_size:
+            raise ValueError(f"Downloaded content exceeds {max_size} bytes")
+        if not data:
+            raise ValueError("Downloaded content is empty")
+        return data
+
+    @staticmethod
+    def _extract_xml(message):
+        """Return the raw XML string from a normalized message."""
+        content = message.get("Content", {})
+        if isinstance(content, dict):
+            return content.get("string", "")
+        return str(content) if content else ""
+
+    async def download_image_message(self, message):
+        """Download image bytes for a GeWe image message.
+
+        Tries HD (type=1) first, falls back to normal (type=2).
+        Returns actual image bytes.
+        """
+        xml = self._extract_xml(message)
+        if not xml:
+            raise ValueError("Image message has no XML content")
+
+        data = None
+        try:
+            data = await self.request("/message/downloadImage", xml=xml, type=1)
+        except Exception:
+            logger.debug("HD image download failed, trying normal quality")
+        if not data or not data.get("fileUrl"):
+            try:
+                data = await self.request("/message/downloadImage", xml=xml, type=2)
+            except Exception as exc:
+                raise RuntimeError("Image download failed for both HD and normal") from exc
+        if not data or not data.get("fileUrl"):
+            raise RuntimeError("Image download returned no fileUrl")
+
+        url = self._resolve_url(data["fileUrl"], self._download_base)
+        return await self._http_download(url)
+
+    async def download_voice_message(self, message):
+        """Download voice bytes for a GeWe voice message.
+
+        Supports direct ImgBuf bytes when available; otherwise calls
+        the GeWe downloadVoice API.
+        Returns actual audio bytes (silk format).
+        """
+        # Try direct ImgBuf first (common in private chats)
+        img_buf = message.get("ImgBuf", {})
+        if isinstance(img_buf, dict):
+            buf = img_buf.get("buffer", "")
+            if buf:
+                try:
+                    return base64.b64decode(buf)
+                except Exception:
+                    pass  # fall through to API download
+
+        xml = self._extract_xml(message)
+        if not xml:
+            raise ValueError("Voice message has no XML content")
+        msg_id = message.get("MsgId", "")
+        data = await self.request("/message/downloadVoice", xml=xml, msgId=str(msg_id))
+        if not data or not data.get("fileUrl"):
+            raise RuntimeError("Voice download returned no fileUrl")
+        url = self._resolve_url(data["fileUrl"], self._download_base)
+        return await self._http_download(url)
+
+    async def download_file_message(self, message):
+        """Download file attachment for a GeWe appmsg type-6 message.
+
+        Returns a dict with ``content`` (bytes), ``filename`` (safe str),
+        ``extension``, and ``mime_type``.
+        """
+        xml = self._extract_xml(message)
+        if not xml:
+            raise ValueError("File message has no XML content")
+
+        try:
+            root = ET.fromstring(xml)
+            appmsg = root.find("appmsg")
+            title = appmsg.find("title").text or "file"
+            appattach = appmsg.find("appattach")
+            attach_id = appattach.find("attachid").text or ""
+            aes_key = appattach.find("aeskey").text or ""
+            total_len = int(appattach.find("totallen").text or "0")
+            file_ext = appattach.find("fileext").text or ""
+        except Exception as exc:
+            raise ValueError("Cannot parse file message XML") from exc
+
+        # Sanitize filename: strip path separators and traversal
+        safe_name = re.sub(r'[/\\]', '_', title)
+        safe_name = re.sub(r'\.\.', '_', safe_name).strip()
+        if not safe_name:
+            safe_name = f"file.{file_ext}" if file_ext else "file"
+
+        data = await self.request(
+            "/message/downloadCdn",
+            aesKey=aes_key,
+            fileId=attach_id,
+            totalSize=total_len,
+            type="file",
+            suffix=file_ext,
+        )
+        if not data or not data.get("fileUrl"):
+            raise RuntimeError("File download returned no fileUrl")
+        url = self._resolve_url(data["fileUrl"], self._download_base)
+        content = await self._http_download(url)
+
+        mime_map = {
+            "pdf": "application/pdf",
+            "doc": "application/msword",
+            "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xls": "application/vnd.ms-excel",
+            "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "ppt": "application/vnd.ms-powerpoint",
+            "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "txt": "text/plain",
+            "zip": "application/zip",
+            "rar": "application/x-rar-compressed",
+            "7z": "application/x-7z-compressed",
+            "mp3": "audio/mpeg",
+            "mp4": "video/mp4",
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "gif": "image/gif",
+        }
+        return {
+            "content": content,
+            "filename": safe_name,
+            "extension": file_ext,
+            "mime_type": mime_map.get(file_ext.lower(), "application/octet-stream"),
+        }
 
     async def get_contract_list(self, wx_seq=0, chatroom_seq=0):
         result = await self.request("/contacts/fetchContactsList")

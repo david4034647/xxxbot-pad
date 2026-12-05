@@ -646,78 +646,84 @@ class XYBot:
             logger.error("解析图片消息失败: {}, 内容: {}", e, message["Content"])
             return
 
-        # 尝试使用新的get_msg_image方法分段下载图片
-        try:
-            if length and length.isdigit():
-                img_length = int(length)
-                logger.debug(f"尝试使用get_msg_image下载图片: MsgId={message.get('MsgId')}, length={img_length}")
+        if getattr(self.bot, "protocol", None) == "gewe":
+            # GeWe: use the client's download_image_message instead of PAD methods
+            try:
+                image_bytes = await self.bot.download_image_message(message)
+                message["Content"] = base64.b64encode(image_bytes).decode('utf-8')
+            except Exception as e:
+                logger.error(f"GeWe图片下载失败: {e}")
+        else:
+            # PAD: 尝试使用新的get_msg_image方法分段下载图片
+            try:
+                if length and length.isdigit():
+                    img_length = int(length)
+                    logger.debug(f"尝试使用get_msg_image下载图片: MsgId={message.get('MsgId')}, length={img_length}")
 
-                # 分段下载图片
-                chunk_size = 64 * 1024  # 64KB
-                chunks = (img_length + chunk_size - 1) // chunk_size  # 向上取整
-                full_image_data = bytearray()
+                    # 分段下载图片
+                    chunk_size = 64 * 1024  # 64KB
+                    chunks = (img_length + chunk_size - 1) // chunk_size  # 向上取整
+                    full_image_data = bytearray()
 
-                logger.info(f"开始分段下载图片，总大小: {img_length} 字节，分 {chunks} 段下载")
+                    logger.info(f"开始分段下载图片，总大小: {img_length} 字节，分 {chunks} 段下载")
 
-                download_success = True
-                for i in range(chunks):
-                    try:
-                        # 下载当前段
-                        start_pos = i * chunk_size
-                        chunk_data = await self.bot.get_msg_image(message.get('MsgId'), message["FromWxid"], img_length, start_pos=start_pos)
-                        if chunk_data and len(chunk_data) > 0:
-                            full_image_data.extend(chunk_data)
-                            logger.debug(f"第 {i+1}/{chunks} 段下载成功，大小: {len(chunk_data)} 字节")
-                        else:
-                            logger.error(f"第 {i+1}/{chunks} 段下载失败，数据为空")
+                    download_success = True
+                    for i in range(chunks):
+                        try:
+                            # 下载当前段
+                            start_pos = i * chunk_size
+                            chunk_data = await self.bot.get_msg_image(message.get('MsgId'), message["FromWxid"], img_length, start_pos=start_pos)
+                            if chunk_data and len(chunk_data) > 0:
+                                full_image_data.extend(chunk_data)
+                                logger.debug(f"第 {i+1}/{chunks} 段下载成功，大小: {len(chunk_data)} 字节")
+                            else:
+                                logger.error(f"第 {i+1}/{chunks} 段下载失败，数据为空")
+                                download_success = False
+                                break
+                        except Exception as e:
+                            logger.error(f"下载第 {i+1}/{chunks} 段时出错: {e}")
                             download_success = False
                             break
-                    except Exception as e:
-                        logger.error(f"下载第 {i+1}/{chunks} 段时出错: {e}")
-                        download_success = False
-                        break
 
-                if download_success and len(full_image_data) > 0:
-                    # 验证图片数据
-                    try:
-                        import base64
-                        from PIL import Image, ImageFile
-                        ImageFile.LOAD_TRUNCATED_IMAGES = True  # 允许加载截断的图片
-
-                        image_data = bytes(full_image_data)
+                    if download_success and len(full_image_data) > 0:
                         # 验证图片数据
-                        Image.open(io.BytesIO(image_data))
-                        message["Content"] = base64.b64encode(image_data).decode('utf-8')
-                        logger.info(f"分段下载图片成功，总大小: {len(image_data)} 字节")
-                    except Exception as img_error:
-                        logger.error(f"验证分段下载的图片数据失败: {img_error}")
-                        # 如果验证失败，尝试使用download_image
+                        try:
+                            from PIL import Image, ImageFile
+                            ImageFile.LOAD_TRUNCATED_IMAGES = True  # 允许加载截断的图片
+
+                            image_data = bytes(full_image_data)
+                            # 验证图片数据
+                            Image.open(io.BytesIO(image_data))
+                            message["Content"] = base64.b64encode(image_data).decode('utf-8')
+                            logger.info(f"分段下载图片成功，总大小: {len(image_data)} 字节")
+                        except Exception as img_error:
+                            logger.error(f"验证分段下载的图片数据失败: {img_error}")
+                            # 如果验证失败，尝试使用download_image
+                            if aeskey and cdnmidimgurl:
+                                logger.warning("尝试使用download_image下载图片")
+                                message["Content"] = await self.bot.download_image(aeskey, cdnmidimgurl)
+                    else:
+                        logger.warning(f"分段下载图片失败，已下载: {len(full_image_data)}/{img_length} 字节")
+                        # 如果分段下载失败，尝试使用download_image
                         if aeskey and cdnmidimgurl:
                             logger.warning("尝试使用download_image下载图片")
                             message["Content"] = await self.bot.download_image(aeskey, cdnmidimgurl)
-                else:
-                    logger.warning(f"分段下载图片失败，已下载: {len(full_image_data)}/{img_length} 字节")
-                    # 如果分段下载失败，尝试使用download_image
-                    if aeskey and cdnmidimgurl:
-                        logger.warning("尝试使用download_image下载图片")
-                        message["Content"] = await self.bot.download_image(aeskey, cdnmidimgurl)
-            elif aeskey and cdnmidimgurl:
-                logger.debug("使用download_image下载图片")
-                message["Content"] = await self.bot.download_image(aeskey, cdnmidimgurl)
-        except Exception as e:
-            logger.error(f"下载图片失败: {e}")
-            if aeskey and cdnmidimgurl:
-                try:
+                elif aeskey and cdnmidimgurl:
+                    logger.debug("使用download_image下载图片")
                     message["Content"] = await self.bot.download_image(aeskey, cdnmidimgurl)
-                except Exception as e2:
-                    logger.error(f"备用方法下载图片也失败: {e2}")
+            except Exception as e:
+                logger.error(f"下载图片失败: {e}")
+                if aeskey and cdnmidimgurl:
+                    try:
+                        message["Content"] = await self.bot.download_image(aeskey, cdnmidimgurl)
+                    except Exception as e2:
+                        logger.error(f"备用方法下载图片也失败: {e2}")
 
         # 如果成功获取图片数据且有MD5值，保存到files目录
         image_data = None
         if message["Content"] and isinstance(message["Content"], str) and message["ImageMD5"]:
             try:
                 # 解码base64获取图片数据
-                import base64
                 image_data = base64.b64decode(message["Content"])
 
                 # 确保files目录存在
@@ -794,7 +800,14 @@ class XYBot:
             is_group=message["IsGroup"]
         )
 
-        if message["IsGroup"] or not message.get("ImgBuf", {}).get("buffer", ""):
+        if getattr(self.bot, "protocol", None) == "gewe":
+            # GeWe: use the client's download_voice_message
+            try:
+                voice_bytes = await self.bot.download_voice_message(message)
+                message["Content"] = voice_bytes
+            except Exception as e:
+                logger.error(f"GeWe语音下载失败: {e}")
+        elif message["IsGroup"] or not message.get("ImgBuf", {}).get("buffer", ""):
             voiceurl, length = None, None
             try:
                 root = ET.fromstring(message["Content"])
@@ -1116,7 +1129,18 @@ class XYBot:
             is_group=message["IsGroup"]
         )
 
-        message["File"] = await self.bot.download_attach(attach_id)
+        if getattr(self.bot, "protocol", None) == "gewe":
+            # GeWe: use the client's download_file_message
+            try:
+                file_result = await self.bot.download_file_message(message)
+                message["File"] = file_result["content"]
+                message["Filename"] = file_result.get("filename", filename)
+                message["FileExtend"] = file_result.get("extension", file_extend)
+                message["FileMimeType"] = file_result.get("mime_type", "")
+            except Exception as e:
+                logger.error(f"GeWe文件下载失败: {e}")
+        else:
+            message["File"] = await self.bot.download_attach(attach_id)
 
         if self.ignore_check(message["FromWxid"], message["SenderWxid"]):
             if self.ignore_protection or not protector.check(14400):

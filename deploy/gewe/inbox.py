@@ -25,11 +25,14 @@ def normalize(event):
     """Translate GeWe callback v1 or v2 to XYBot's message shape."""
     if event.get("Appid", event.get("appid", event.get("appId"))) != secret("app_id"):
         return None
-    data = event.get("Data", event)
+    data = event.get("Data", event.get("data", event))
     if not isinstance(data, dict):
         return None
     kind = data.get("MsgType", data.get("msgType"))
-    kinds = {"TEXT": 1, "IMAGE": 3, "VOICE": 34, "VIDEO": 43, "EMOJI": 47}
+    kinds = {
+        "TEXT": 1, "IMAGE": 3, "VOICE": 34, "VIDEO": 43, "EMOJI": 47,
+        "APP": 49, "LINK": 49, "FILE": 49, "APPMSG": 49,
+    }
     kind = kinds.get(kind, kind)
     key = data.get("NewMsgId") or data.get("newMsgId") or data.get("MsgId") or data.get("msgId")
     if not key or not str(kind).isdigit():
@@ -39,9 +42,17 @@ def normalize(event):
                            ("Content", "Content", "content")):
         val = data.get(old, data.get(new, ""))
         msg[dest] = val if isinstance(val, dict) else {"string": val}
-    if data.get("fromGroup") and not data.get("isSelf"):
-        msg["FromUserName"] = {"string": data["fromGroup"]}
-        msg["Content"] = {"string": f"{data['fromUser']}:\n{msg['Content']['string']}"}
+    from_group = data.get("fromGroup")
+    is_self = data.get("isSelf", False)
+    if from_group:
+        # Group callback: FromUserName must always be the actual group.
+        msg["FromUserName"] = {"string": from_group}
+        if not is_self:
+            from_user = data.get("fromUser", data.get("FromUserName", ""))
+            if isinstance(from_user, dict):
+                from_user = from_user.get("string", "")
+            content_str = msg["Content"].get("string", "")
+            msg["Content"] = {"string": f"{from_user}:\n{content_str}"}
     msg["MsgId"] = data.get("MsgId") or data.get("msgId") or key
     msg["NewMsgId"] = key
     msg["MsgType"] = int(kind)
