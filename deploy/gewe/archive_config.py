@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import tomllib
 from pathlib import Path
 
@@ -41,6 +42,7 @@ class ArchiveConfig:
         self._enabled: bool = False
         self._whitelist: list[str] = []
         self._loaded: bool = False
+        self._lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Public API
@@ -79,6 +81,10 @@ class ArchiveConfig:
     # ------------------------------------------------------------------
 
     def _maybe_reload(self) -> None:
+        with self._lock:
+            self._maybe_reload_locked()
+
+    def _maybe_reload_locked(self) -> None:
         try:
             st = os.stat(self.path)
             mtime_ns = st.st_mtime_ns

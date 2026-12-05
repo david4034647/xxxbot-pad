@@ -141,11 +141,17 @@ def enqueue(event):
 
     raw_json = None
     if should_archive:
+        # Serialization failure must surface so the receiver can retry.
+        # Silently downgrading to inbox-only would lose whitelisted archive
+        # data.  The exception propagates before the transaction commits.
         try:
             raw_json = json.dumps(event, ensure_ascii=False)
-        except Exception as exc:  # pragma: no cover - defensive
-            log.warning("archive raw serialize failed: %s", exc)
-            should_archive = False
+        except (TypeError, ValueError) as exc:
+            log.error(
+                "archive raw serialize failed for whitelisted group %s: %s",
+                group_wxid, exc,
+            )
+            raise
 
     now = time.time()
     # Single transaction: normal inbox insert + optional archive insert.
@@ -159,12 +165,6 @@ def enqueue(event):
             (full_key, payload),
         )
         if should_archive:
-            db.execute(
-                """
-                INSERT OR IGNORE INTO archive_queue
-                    (event_key, group_wxid, raw_payload, normalized_payload,
-                     enqueued_at, attempts, available_at)
-                VALUES (?, ?, ?, ?, ?, 0, ?)
-                """,
-                (full_key, group_wxid, raw_json, payload, now, now),
+            archive_queue.enqueue_in_transaction(
+                db, full_key, group_wxid, event, msg, now=now,
             )
