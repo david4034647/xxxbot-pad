@@ -243,18 +243,15 @@ class HttpDownloadHardeningTests(unittest.TestCase):
         mock_resp.headers = {}  # No Content-Length
         mock_resp.raise_for_status = MagicMock()
 
-        # Simulate streaming that returns data in chunks
+        # Provide a real async iter_any that yields chunks exceeding max_size.
         chunks = [oversize_data[:1024], oversize_data[1024:]]
-        chunk_iter = iter(chunks)
 
-        async def mock_read(n=-1):
-            try:
-                return next(chunk_iter)
-            except StopIteration:
-                return b""
+        async def mock_iter_any():
+            for chunk in chunks:
+                yield chunk
 
         mock_resp.content = MagicMock()
-        mock_resp.content.read = mock_read
+        mock_resp.content.iter_any = mock_iter_any
 
         mock_session = AsyncMock()
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
@@ -265,8 +262,10 @@ class HttpDownloadHardeningTests(unittest.TestCase):
         ))
 
         with patch("aiohttp.ClientSession", return_value=mock_session):
-            with self.assertRaises(ValueError, msg="oversize streamed body"):
+            with self.assertRaises(ValueError) as ctx:
                 asyncio.run(client._http_download("https://example.com/big", max_size=1024))
+            # Must be the oversize guard, not the empty-content guard.
+            self.assertIn("exceeds", str(ctx.exception))
 
 
 class ApiDataValidationTests(unittest.TestCase):
