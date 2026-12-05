@@ -855,5 +855,530 @@ class EnqueueInTransactionTests(unittest.TestCase):
             self.assertEqual(q.pending(), 1)
 
 
+# ---------------------------------------------------------------------------
+# I1: Concurrent claim_batch race regression
+# ---------------------------------------------------------------------------
+
+
+class ClaimBatchRaceTests(unittest.TestCase):
+    """Two owners racing claim_batch on the same rows must not both get them."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.db = str(Path(self._td.name) / "q.sqlite3")
+        self.q = _make_queue(self.db)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_concurrent_claims_no_overlap(self):
+        now = 1000.0
+        for i in range(20):
+            self.q.enqueue(f"k{i}", "g@chatroom", {}, {}, now=now)
+
+        results = {"a": [], "b": []}
+        barrier = threading.Barrier(2)
+
+        def claim(owner_key, owner_name):
+            barrier.wait(timeout=5)
+            rows = self.q.claim_batch(10, owner=owner_name, lease_seconds=60, now=now)
+            results[owner_key] = [r.id for r in rows]
+
+        t_a = threading.Thread(target=claim, args=("a", "owner-a"))
+        t_b = threading.Thread(target=claim, args=("b", "owner-b"))
+        t_a.start()
+        t_b.start()
+        t_a.join(timeout=10)
+        t_b.join(timeout=10)
+
+        ids_a = set(results["a"])
+        ids_b = set(results["b"])
+        overlap = ids_a & ids_b
+        self.assertEqual(overlap, set(), f"both owners claimed same rows: {overlap}")
+        self.assertEqual(len(ids_a) + len(ids_b), 20)
+
+
+# ---------------------------------------------------------------------------
+# I2: close() with timeout must cancel hung work
+# ---------------------------------------------------------------------------
+
+
+class CloseTimeoutTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.queue_db = str(Path(self._td.name) / "queue.sqlite3")
+        self.archive_db = str(Path(self._td.name) / "archive.sqlite3")
+        self.queue = _make_queue(self.queue_db)
+        self.repo = repo_mod.ArchiveRepository(self.archive_db)
+        await self.repo.initialize()
+
+    async def asyncTearDown(self):
+        await self.repo.close()
+        self._td.cleanup()
+
+    async def test_close_cancels_hung_insert(self):
+        self.queue.enqueue(
+            "k1", fx.GROUP_WXID,
+            {"Data": {"NewMsgId": 1}},
+            {
+                "MsgId": 1, "NewMsgId": "1",
+                "FromUserName": {"string": fx.GROUP_WXID},
+                "ToWxid": {"string": fx.BOT_WXID},
+                "MsgType": 1,
+                "Content": {"string": "x"},
+                "CreateTime": 1733447040,
+            },
+        )
+        started = asyncio.Event()
+
+        async def hung_insert(entries):
+            started.set()
+            await asyncio.sleep(9999)  # hangs forever
+
+        self.repo.insert_batch = hung_insert
+
+        svc = svc_mod.GroupArchiveService(
+            queue=self.queue, repository=self.repo,
+        )
+        task = asyncio.create_task(svc.run())
+        await asyncio.wait_for(started.wait(), timeout=2)
+        # close with a short timeout must return, not hang.
+        await asyncio.wait_for(svc.close(timeout=0.5), timeout=3)
+        await asyncio.wait_for(task, timeout=3)
+        # Row must NOT be acked.
+        self.assertEqual(self.queue.pending(), 1)
+
+    async def test_close_graceful_completion(self):
+        self.queue.enqueue(
+            "k1", fx.GROUP_WXID,
+            {"Data": {"NewMsgId": 1}},
+            {
+                "MsgId": 1, "NewMsgId": "1",
+                "FromUserName": {"string": fx.GROUP_WXID},
+                "ToWxid": {"string": fx.BOT_WXID},
+                "MsgType": 1,
+                "Content": {"string": "x"},
+                "CreateTime": 1733447040,
+            },
+        )
+        svc = svc_mod.GroupArchiveService(
+            queue=self.queue, repository=self.repo,
+        )
+        task = asyncio.create_task(svc.run())
+        await asyncio.sleep(0.2)
+        await svc.close(timeout=5)
+        await asyncio.wait_for(task, timeout=5)
+        self.assertEqual(self.queue.pending(), 0)
+        self.assertEqual(await self.repo.count(), 1)
+
+
+# ---------------------------------------------------------------------------
+# I3: Mixed-attempt batch retry
+# ---------------------------------------------------------------------------
+
+
+class MixedAttemptRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.queue_db = str(Path(self._td.name) / "queue.sqlite3")
+        self.archive_db = str(Path(self._td.name) / "archive.sqlite3")
+        self.queue = _make_queue(self.queue_db)
+        self.repo = repo_mod.ArchiveRepository(self.archive_db)
+        await self.repo.initialize()
+
+    async def asyncTearDown(self):
+        await self.repo.close()
+        self._td.cleanup()
+
+    async def test_mixed_attempts_get_different_delays(self):
+        now = time.time()
+        # Enqueue two rows.
+        self.queue.enqueue("fresh", fx.GROUP_WXID, {"Data": {"NewMsgId": 1}}, {
+            "MsgId": 1, "NewMsgId": "1",
+            "FromUserName": {"string": fx.GROUP_WXID},
+            "ToWxid": {"string": fx.BOT_WXID},
+            "MsgType": 1, "Content": {"string": "x"}, "CreateTime": 1733447040,
+        }, now=now)
+        self.queue.enqueue("chronic", fx.GROUP_WXID, {"Data": {"NewMsgId": 2}}, {
+            "MsgId": 2, "NewMsgId": "2",
+            "FromUserName": {"string": fx.GROUP_WXID},
+            "ToWxid": {"string": fx.BOT_WXID},
+            "MsgType": 1, "Content": {"string": "x"}, "CreateTime": 1733447040,
+        }, now=now)
+
+        # Manually bump attempts on the chronic row.
+        conn = sqlite3.connect(self.queue_db)
+        conn.execute("UPDATE archive_queue SET attempts=5 WHERE event_key='chronic'")
+        conn.commit()
+        conn.close()
+
+        svc = svc_mod.GroupArchiveService(
+            queue=self.queue, repository=self.repo,
+            max_retries=10, base_backoff_seconds=1.0, max_backoff_seconds=60.0, jitter=False,
+        )
+
+        # Force DB failure so retry path is hit.
+        async def fail_insert(entries):
+            raise RuntimeError("boom")
+
+        self.repo.insert_batch = fail_insert
+        await svc.run_once()
+
+        # Check that the two rows got different available_at values.
+        conn = sqlite3.connect(self.queue_db)
+        rows = conn.execute(
+            "SELECT event_key, available_at FROM archive_queue ORDER BY event_key"
+        ).fetchall()
+        conn.close()
+        self.assertEqual(len(rows), 2)
+        chronic = [r for r in rows if r[0] == "chronic"][0]
+        fresh = [r for r in rows if r[0] == "fresh"][0]
+        # Chronic (attempts=5) should have a longer delay than fresh (attempts=0).
+        self.assertGreater(chronic[1], fresh[1])
+
+
+# ---------------------------------------------------------------------------
+# I4: Dead-letter enforcement
+# ---------------------------------------------------------------------------
+
+
+class DeadLetterTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.queue_db = str(Path(self._td.name) / "queue.sqlite3")
+        self.archive_db = str(Path(self._td.name) / "archive.sqlite3")
+        self.queue = _make_queue(self.queue_db)
+        self.repo = repo_mod.ArchiveRepository(self.archive_db)
+        await self.repo.initialize()
+
+    async def asyncTearDown(self):
+        await self.repo.close()
+        self._td.cleanup()
+
+    async def test_dead_letter_columns_exist(self):
+        conn = sqlite3.connect(self.queue_db)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(archive_queue)").fetchall()}
+        conn.close()
+        self.assertIn("dead_lettered_at", cols)
+
+    async def test_max_retries_dead_letters_row(self):
+        now = time.time()
+        self.queue.enqueue("poison", fx.GROUP_WXID, {"Data": {"NewMsgId": 1}}, {
+            "MsgId": 1, "NewMsgId": "1",
+            "FromUserName": {"string": fx.GROUP_WXID},
+            "ToWxid": {"string": fx.BOT_WXID},
+            "MsgType": 1, "Content": {"string": "x"}, "CreateTime": 1733447040,
+        }, now=now)
+        # Set attempts to max_retries.
+        conn = sqlite3.connect(self.queue_db)
+        conn.execute("UPDATE archive_queue SET attempts=3 WHERE event_key='poison'")
+        conn.commit()
+        conn.close()
+
+        svc = svc_mod.GroupArchiveService(
+            queue=self.queue, repository=self.repo,
+            max_retries=3, base_backoff_seconds=0.0, jitter=False,
+        )
+
+        async def fail_insert(entries):
+            raise RuntimeError("permanent failure")
+
+        self.repo.insert_batch = fail_insert
+        await svc.run_once()
+
+        # Row should be dead-lettered, not retried.
+        conn = sqlite3.connect(self.queue_db)
+        row = conn.execute(
+            "SELECT dead_lettered_at, last_error FROM archive_queue WHERE event_key='poison'"
+        ).fetchone()
+        conn.close()
+        self.assertIsNotNone(row[0], "row should be dead-lettered")
+        self.assertIn("permanent failure", row[1])
+
+    async def test_dead_lettered_rows_not_claimed(self):
+        now = time.time()
+        self.queue.enqueue("dead", fx.GROUP_WXID, {}, {}, now=now)
+        conn = sqlite3.connect(self.queue_db)
+        conn.execute(
+            "UPDATE archive_queue SET dead_lettered_at=? WHERE event_key='dead'",
+            (now,),
+        )
+        conn.commit()
+        conn.close()
+
+        svc = svc_mod.GroupArchiveService(
+            queue=self.queue, repository=self.repo,
+        )
+        result = await svc.run_once()
+        self.assertEqual(result["claimed"], 0)
+
+    async def test_dead_letter_status_visible(self):
+        now = time.time()
+        self.queue.enqueue("dead", fx.GROUP_WXID, {}, {}, now=now)
+        conn = sqlite3.connect(self.queue_db)
+        conn.execute(
+            "UPDATE archive_queue SET dead_lettered_at=? WHERE event_key='dead'",
+            (now,),
+        )
+        conn.commit()
+        conn.close()
+
+        status = self.queue.status()
+        self.assertIn("dead_lettered", status)
+        self.assertEqual(status["dead_lettered"], 1)
+
+    async def test_retry_dead_letter_resets_row(self):
+        now = time.time()
+        self.queue.enqueue("dead", fx.GROUP_WXID, {"Data": {"NewMsgId": 1}}, {
+            "MsgId": 1, "NewMsgId": "1",
+            "FromUserName": {"string": fx.GROUP_WXID},
+            "ToWxid": {"string": fx.BOT_WXID},
+            "MsgType": 1, "Content": {"string": "x"}, "CreateTime": 1733447040,
+        }, now=now)
+        conn = sqlite3.connect(self.queue_db)
+        conn.execute(
+            "UPDATE archive_queue SET dead_lettered_at=?, attempts=10 WHERE event_key='dead'",
+            (now,),
+        )
+        conn.commit()
+        conn.close()
+
+        # Operator resets the dead letter.
+        count = self.queue.retry_dead_letter("dead")
+        self.assertEqual(count, 1)
+
+        # Row should be claimable again.
+        svc = svc_mod.GroupArchiveService(
+            queue=self.queue, repository=self.repo,
+        )
+        result = await svc.run_once()
+        self.assertEqual(result["claimed"], 1)
+        self.assertEqual(result["inserted"], 1)
+
+    async def test_no_retry_storm_for_dead_letters(self):
+        """Dead-lettered rows must not be re-claimed in a tight loop."""
+        now = time.time()
+        self.queue.enqueue("poison", fx.GROUP_WXID, {"Data": {"NewMsgId": 1}}, {
+            "MsgId": 1, "NewMsgId": "1",
+            "FromUserName": {"string": fx.GROUP_WXID},
+            "ToWxid": {"string": fx.BOT_WXID},
+            "MsgType": 1, "Content": {"string": "x"}, "CreateTime": 1733447040,
+        }, now=now)
+        conn = sqlite3.connect(self.queue_db)
+        conn.execute("UPDATE archive_queue SET attempts=5 WHERE event_key='poison'")
+        conn.commit()
+        conn.close()
+
+        svc = svc_mod.GroupArchiveService(
+            queue=self.queue, repository=self.repo,
+            max_retries=3, base_backoff_seconds=0.0, jitter=False,
+        )
+
+        async def fail_insert(entries):
+            raise RuntimeError("permanent failure")
+
+        self.repo.insert_batch = fail_insert
+
+        # Run multiple times; after dead-lettering, subsequent runs should claim 0.
+        await svc.run_once()
+        result2 = await svc.run_once()
+        self.assertEqual(result2["claimed"], 0)
+
+
+# ---------------------------------------------------------------------------
+# I5: Per-row normalization failure enters retry/dead-letter
+# ---------------------------------------------------------------------------
+
+
+class PerRowNormalizationFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.queue_db = str(Path(self._td.name) / "queue.sqlite3")
+        self.archive_db = str(Path(self._td.name) / "archive.sqlite3")
+        self.queue = _make_queue(self.queue_db)
+        self.repo = repo_mod.ArchiveRepository(self.archive_db)
+        await self.repo.initialize()
+
+    async def asyncTearDown(self):
+        await self.repo.close()
+        self._td.cleanup()
+
+    async def test_unserializable_entry_goes_to_retry_not_escape(self):
+        """If _normalize_entry raises for a row, the batch must go through
+        queue.retry, not escape run_once until lease expiry."""
+        now = time.time()
+        # Enqueue a row whose raw payload is valid JSON in the queue but
+        # will fail json.dumps in the repository (e.g. contains a set).
+        # We simulate by directly inserting a row with a payload that
+        # json.loads will return as a dict containing a set-like object.
+        # Actually, we test the service path: if insert_batch raises
+        # a non-DB error (like ValueError from _normalize_entry), the
+        # service must still call queue.retry.
+        self.queue.enqueue("bad", fx.GROUP_WXID, {"Data": {"NewMsgId": 1}}, {
+            "MsgId": 1, "NewMsgId": "1",
+            "FromUserName": {"string": fx.GROUP_WXID},
+            "ToWxid": {"string": fx.BOT_WXID},
+            "MsgType": 1, "Content": {"string": "x"}, "CreateTime": 1733447040,
+        }, now=now)
+
+        svc = svc_mod.GroupArchiveService(
+            queue=self.queue, repository=self.repo,
+            max_retries=5, base_backoff_seconds=0.0, jitter=False,
+        )
+
+        # Make insert_batch raise a ValueError (simulating normalization failure).
+        async def bad_insert(entries):
+            raise ValueError("normalization failed")
+
+        self.repo.insert_batch = bad_insert
+        result = await svc.run_once()
+        # Must not raise; must go through retry.
+        self.assertEqual(result["inserted"], 0)
+        self.assertIn("error", result)
+        # Row should still be in queue (retry, not ack).
+        self.assertEqual(self.queue.pending(), 1)
+
+
+# ---------------------------------------------------------------------------
+# I6: row_factory set once, not ad hoc
+# ---------------------------------------------------------------------------
+
+
+class RowFactoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_row_factory_set_at_initialize(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = str(Path(td) / "archive.sqlite3")
+            repo = repo_mod.ArchiveRepository(db_path)
+            await repo.initialize()
+            try:
+                # After initialize, row_factory should be set on the connection.
+                self.assertIsNotNone(repo._conn.row_factory)
+            finally:
+                await repo.close()
+
+
+# ---------------------------------------------------------------------------
+# Minor: sender wxid with dots
+# ---------------------------------------------------------------------------
+
+
+class SenderWxidDotsTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self._td.name) / "archive.sqlite3")
+        self.repo = repo_mod.ArchiveRepository(self.db_path)
+        await self.repo.initialize()
+
+    async def asyncTearDown(self):
+        await self.repo.close()
+        self._td.cleanup()
+
+    async def test_sender_wxid_with_dots(self):
+        raw = {"Data": {"NewMsgId": 1}}
+        normalized = {
+            "MsgId": 1, "NewMsgId": "1",
+            "FromUserName": {"string": fx.GROUP_WXID},
+            "ToWxid": {"string": fx.BOT_WXID},
+            "MsgType": 1,
+            "Content": {"string": "wxid_abc.def:\nhello with dots"},
+            "CreateTime": 1733447040,
+        }
+        entries = [_make_entry("app:dots", fx.GROUP_WXID, raw, normalized)]
+        await self.repo.insert_batch(entries)
+        row = await self.repo.get_by_event_key("app:dots")
+        self.assertEqual(row["sender_wxid"], "wxid_abc.def")
+        self.assertEqual(row["content_text"], "hello with dots")
+
+
+# ---------------------------------------------------------------------------
+# Minor: locked-other-owner busy spin
+# ---------------------------------------------------------------------------
+
+
+class LockedOtherOwnerBusySpinTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.queue_db = str(Path(self._td.name) / "queue.sqlite3")
+        self.archive_db = str(Path(self._td.name) / "archive.sqlite3")
+        self.queue = _make_queue(self.queue_db)
+        self.repo = repo_mod.ArchiveRepository(self.archive_db)
+        await self.repo.initialize()
+
+    async def asyncTearDown(self):
+        await self.repo.close()
+        self._td.cleanup()
+
+    async def test_locked_rows_cause_minimum_flush_wait(self):
+        """When rows are locked by another owner, run() must not busy-spin."""
+        now = time.time()
+        self.queue.enqueue("locked", fx.GROUP_WXID, {}, {}, now=now)
+        # Lock the row to another owner with a long lease.
+        self.queue.claim_batch(1, owner="other-owner", lease_seconds=300, now=now)
+
+        svc = svc_mod.GroupArchiveService(
+            queue=self.queue, repository=self.repo,
+            flush_interval_ms=50,
+        )
+        call_count = {"n": 0}
+        original_claim = self.queue.claim_batch
+
+        def counting_claim(*args, **kwargs):
+            call_count["n"] += 1
+            return original_claim(*args, **kwargs)
+
+        self.queue.claim_batch = counting_claim
+
+        task = asyncio.create_task(svc.run())
+        await asyncio.sleep(0.3)
+        await svc.close(timeout=2)
+        await asyncio.wait_for(task, timeout=3)
+        # Must not spin: with 50ms flush and 300ms runtime, expect ~6 calls.
+        self.assertLess(call_count["n"], 50)
+
+
+# ---------------------------------------------------------------------------
+# Minor: duplicate JSON serialization in inbox hot path
+# ---------------------------------------------------------------------------
+
+
+class InboxDuplicateSerializationTests(unittest.TestCase):
+    def test_inbox_does_not_double_serialize(self):
+        """inbox.enqueue should pass pre-serialized JSON to enqueue_in_transaction."""
+        with tempfile.TemporaryDirectory() as td:
+            db_path = str(Path(td) / "inbox.sqlite3")
+            cfg_path = Path(td) / "main_config.toml"
+            cfg_path.write_text(
+                f'[GroupArchive]\nenabled = true\ngroup-whitelist = ["{fx.GROUP_WXID}"]\n',
+                encoding="utf-8",
+            )
+            orig_db = _INBOX.DB
+            _INBOX.DB = db_path
+            _INBOX.archive_config = _ARCHIVE_CONFIG.ArchiveConfig(path=cfg_path)
+            _INBOX.archive_queue = _ARCHIVE_QUEUE.ArchiveQueue(db_path=db_path)
+            _INBOX.initialize()
+
+            try:
+                # Spy on enqueue_in_transaction to verify pre-serialized JSON is passed.
+                original_eit = _INBOX.archive_queue.enqueue_in_transaction
+                captured_kwargs = {}
+
+                def spy_eit(db, event_key, group_wxid, raw_event, normalized, **kwargs):
+                    captured_kwargs.update(kwargs)
+                    return original_eit(db, event_key, group_wxid, raw_event, normalized, **kwargs)
+
+                _INBOX.archive_queue.enqueue_in_transaction = spy_eit
+
+                event = fx.clone(fx.V1_GROUP_TEXT)
+                _INBOX.enqueue(event)
+
+                # Verify raw_json and norm_json were passed (no double serialization).
+                self.assertIn("raw_json", captured_kwargs)
+                self.assertIn("norm_json", captured_kwargs)
+                self.assertIsNotNone(captured_kwargs["raw_json"])
+                self.assertIsNotNone(captured_kwargs["norm_json"])
+            finally:
+                _INBOX.DB = orig_db
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,12 @@ not permanently block rows.  The default owner is ``"default"`` for
 backward compatibility, but production consumers should use unique owner
 IDs.
 
+Dead-letter: rows that exceed ``max_retries`` are marked with
+``dead_lettered_at`` instead of being retried indefinitely.  Dead-lettered
+rows are excluded from ``claim_batch`` but remain in the table for
+operator inspection.  Use :meth:`retry_dead_letter` to reset a row for
+re-processing.
+
 Single-process, single-writer assumption: only one consumer calls
 ``claim_batch`` / ``ack`` / ``retry`` at a time per owner.  All operations
 are synchronous ``sqlite3`` and intended to be invoked via
@@ -87,8 +93,9 @@ class ArchiveQueue:
         """Create the archive_queue table and indices if missing.
 
         Does not touch the normal ``inbox`` / ``failures`` tables.
-        Adds lease columns (``locked_by`` / ``locked_until``) via ALTER
-        if absent so existing deployments migrate transparently.
+        Adds lease columns (``locked_by`` / ``locked_until``) and
+        dead-letter column (``dead_lettered_at``) via ALTER if absent
+        so existing deployments migrate transparently.
         """
         with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
@@ -107,7 +114,7 @@ class ArchiveQueue:
                 )
                 """
             )
-            # Lease columns (idempotent migration).
+            # Idempotent column migrations.
             cols = {
                 r[1] for r in db.execute("PRAGMA table_info(archive_queue)").fetchall()
             }
@@ -115,6 +122,8 @@ class ArchiveQueue:
                 db.execute("ALTER TABLE archive_queue ADD COLUMN locked_by TEXT")
             if "locked_until" not in cols:
                 db.execute("ALTER TABLE archive_queue ADD COLUMN locked_until REAL")
+            if "dead_lettered_at" not in cols:
+                db.execute("ALTER TABLE archive_queue ADD COLUMN dead_lettered_at REAL")
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_archive_queue_group ON archive_queue(group_wxid)"
             )
@@ -134,6 +143,9 @@ class ArchiveQueue:
         raw_event: dict,
         normalized: dict,
         now: "float | None" = None,
+        *,
+        raw_json: "str | None" = None,
+        norm_json: "str | None" = None,
     ) -> bool:
         """Insert a new archive row inside an existing transaction.
 
@@ -143,10 +155,16 @@ class ArchiveQueue:
 
         Raises on JSON serialization failure so the caller can roll back
         and retry rather than silently losing the archive row.
+
+        Optional ``raw_json`` / ``norm_json`` allow the caller to pass
+        pre-serialized JSON strings to avoid double serialization in hot
+        paths.
         """
         ts = time.time() if now is None else float(now)
-        raw_json = json.dumps(raw_event, ensure_ascii=False)
-        norm_json = json.dumps(normalized, ensure_ascii=False)
+        if raw_json is None:
+            raw_json = json.dumps(raw_event, ensure_ascii=False)
+        if norm_json is None:
+            norm_json = json.dumps(normalized, ensure_ascii=False)
         cur = db.execute(
             """
             INSERT OR IGNORE INTO archive_queue
@@ -188,49 +206,50 @@ class ArchiveQueue:
     ) -> list[ArchiveEntry]:
         """Return up to ``limit`` due entries ordered by id, locked to ``owner``.
 
-        Only claims rows that are unclaimed or whose lease has expired.
-        Selected rows are locked in the same transaction.  On crash, the
-        lease expires and another owner can reclaim.
+        Only claims rows that are unclaimed or whose lease has expired,
+        excluding dead-lettered rows.  The UPDATE is conditional on the
+        same predicate so concurrent owners cannot double-claim.  On
+        crash, the lease expires and another owner can reclaim.
         """
         if limit <= 0:
             return []
         ts = time.time() if now is None else float(now)
         lock_until = ts + max(0.0, float(lease_seconds))
         with self._connect() as db:
-            # Select claimable ids.
-            rows = db.execute(
+            # Atomic conditional UPDATE: only lock rows that match the
+            # claimable predicate at UPDATE time.  This prevents the
+            # SELECT-then-UPDATE race where two owners both SELECT the
+            # same rows before either UPDATEs.
+            cur = db.execute(
                 """
-                SELECT id FROM archive_queue
-                WHERE available_at <= ?
-                  AND (locked_by IS NULL OR locked_until <= ? OR locked_by = ?)
-                ORDER BY id ASC
-                LIMIT ?
-                """,
-                (ts, ts, owner, limit),
-            ).fetchall()
-            if not rows:
-                return []
-            ids = [r[0] for r in rows]
-            placeholders = ",".join("?" for _ in ids)
-            # Lock them.
-            db.execute(
-                f"""
                 UPDATE archive_queue
                 SET locked_by = ?, locked_until = ?
-                WHERE id IN ({placeholders})
+                WHERE id IN (
+                    SELECT id FROM archive_queue
+                    WHERE available_at <= ?
+                      AND dead_lettered_at IS NULL
+                      AND (locked_by IS NULL OR locked_until <= ? OR locked_by = ?)
+                    ORDER BY id ASC
+                    LIMIT ?
+                )
+                AND available_at <= ?
+                AND dead_lettered_at IS NULL
+                AND (locked_by IS NULL OR locked_until <= ? OR locked_by = ?)
                 """,
-                [owner, lock_until, *ids],
+                (owner, lock_until, ts, ts, owner, limit, ts, ts, owner),
             )
-            # Fetch full rows.
+            if cur.rowcount == 0:
+                return []
+            # Fetch only the rows we actually locked.
             full = db.execute(
-                f"""
+                """
                 SELECT id, event_key, group_wxid, raw_payload, normalized_payload,
                        attempts, enqueued_at, available_at
                 FROM archive_queue
-                WHERE id IN ({placeholders})
+                WHERE locked_by = ? AND locked_until = ?
                 ORDER BY id ASC
                 """,
-                ids,
+                (owner, lock_until),
             ).fetchall()
         return [
             ArchiveEntry(
@@ -298,6 +317,61 @@ class ArchiveQueue:
             )
             return cur.rowcount
 
+    def dead_letter(
+        self,
+        ids: Iterable[int],
+        error: str,
+        owner: str = _DEFAULT_OWNER,
+        now: "float | None" = None,
+    ) -> int:
+        """Mark the given ids as dead-lettered, if owned by ``owner``.
+
+        Sets ``dead_lettered_at`` and clears the lease.  Dead-lettered rows
+        are excluded from ``claim_batch`` but remain in the table for
+        operator inspection.  Returns the number of rows actually updated.
+        """
+        id_list = [int(i) for i in ids]
+        if not id_list:
+            return 0
+        ts = time.time() if now is None else float(now)
+        safe_err = (error or "")[:_ERROR_CAP]
+        placeholders = ",".join("?" for _ in id_list)
+        with self._connect() as db:
+            cur = db.execute(
+                f"""
+                UPDATE archive_queue
+                SET dead_lettered_at = ?,
+                    last_error = ?,
+                    locked_by = NULL,
+                    locked_until = NULL
+                WHERE id IN ({placeholders}) AND locked_by = ?
+                """,
+                [ts, safe_err, *id_list, owner],
+            )
+            return cur.rowcount
+
+    def retry_dead_letter(self, event_key: str) -> int:
+        """Reset a dead-lettered row so it can be claimed again.
+
+        Clears ``dead_lettered_at``, resets ``attempts`` to 0, and makes
+        the row immediately available.  Returns 1 if the row was reset,
+        0 if it was not found or not dead-lettered.
+        """
+        with self._connect() as db:
+            cur = db.execute(
+                """
+                UPDATE archive_queue
+                SET dead_lettered_at = NULL,
+                    attempts = 0,
+                    available_at = ?,
+                    locked_by = NULL,
+                    locked_until = NULL
+                WHERE event_key = ? AND dead_lettered_at IS NOT NULL
+                """,
+                (time.time(), event_key),
+            )
+            return cur.rowcount
+
     # ------------------------------------------------------------------
     # Introspection helpers
     # ------------------------------------------------------------------
@@ -308,10 +382,10 @@ class ArchiveQueue:
             return int(db.execute("SELECT COUNT(*) FROM archive_queue").fetchone()[0])
 
     def next_due(self) -> "float | None":
-        """Return the smallest ``available_at`` among pending rows, or None."""
+        """Return the smallest ``available_at`` among claimable rows, or None."""
         with self._connect() as db:
             row = db.execute(
-                "SELECT MIN(available_at) FROM archive_queue"
+                "SELECT MIN(available_at) FROM archive_queue WHERE dead_lettered_at IS NULL"
             ).fetchone()
         return row[0] if row and row[0] is not None else None
 
@@ -319,10 +393,14 @@ class ArchiveQueue:
         """Return a small status dict useful for diagnostics."""
         with self._connect() as db:
             total = db.execute("SELECT COUNT(*) FROM archive_queue").fetchone()[0]
+            dead = db.execute(
+                "SELECT COUNT(*) FROM archive_queue WHERE dead_lettered_at IS NOT NULL"
+            ).fetchone()[0]
             row = db.execute(
-                "SELECT MIN(available_at) FROM archive_queue"
+                "SELECT MIN(available_at) FROM archive_queue WHERE dead_lettered_at IS NULL"
             ).fetchone()
         return {
             "pending": int(total),
+            "dead_lettered": int(dead),
             "next_due": row[0] if row and row[0] is not None else None,
         }

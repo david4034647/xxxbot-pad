@@ -62,6 +62,7 @@ class GroupArchiveService:
         self._closed = asyncio.Event()
         self._running = False
         self._run_lock = asyncio.Lock()
+        self._active_task: Optional[asyncio.Task] = None
 
     # ------------------------------------------------------------------
     # Public API
@@ -72,8 +73,8 @@ class GroupArchiveService:
 
         Returns a dict with ``claimed``, ``inserted``, and ``mapping``
         (event_key -> archived message id).  On DB failure the rows are
-        scheduled for retry with bounded exponential backoff and the
-        returned dict has ``inserted == 0``.
+        scheduled for retry with bounded exponential backoff (grouped by
+        attempts) or dead-lettered if max_retries is exceeded.
         """
         entries = await asyncio.to_thread(
             self.queue.claim_batch,
@@ -114,11 +115,7 @@ class GroupArchiveService:
             mapping = await self.repository.insert_batch(batch)
         except Exception as exc:
             log.warning("archive insert_batch failed: %s", exc)
-            ids = [e.id for e in valid]
-            delay = self._backoff(valid[0].attempts if valid else 0)
-            await asyncio.to_thread(
-                self.queue.retry, ids, str(exc), delay, owner=self.owner
-            )
+            await self._handle_batch_failure(valid, exc)
             return {
                 "claimed": len(entries),
                 "inserted": 0,
@@ -144,6 +141,7 @@ class GroupArchiveService:
             if self._running:
                 raise RuntimeError("run() already in progress")
             self._running = True
+        self._active_task = asyncio.current_task()
         try:
             while not self._closed.is_set():
                 result = await self.run_once()
@@ -151,28 +149,73 @@ class GroupArchiveService:
                     # Drain backlog immediately.
                     continue
                 # Idle: wait for flush interval or next due row.
+                # Always wait at least the flush interval to avoid busy-spin
+                # when rows are locked by another owner.
                 wait = self.flush_interval_ms / 1000.0
                 next_due = await asyncio.to_thread(self.queue.next_due)
                 if next_due is not None:
                     delta = next_due - time.time()
                     if delta > 0:
-                        wait = min(wait, delta)
-                    else:
-                        wait = 0.01
+                        wait = max(wait, min(wait, delta))
+                    # If next_due is in the past but we claimed 0 rows,
+                    # rows are locked by another owner; keep flush wait.
                 try:
                     await asyncio.wait_for(self._closed.wait(), timeout=wait)
                 except asyncio.TimeoutError:
                     pass
+        except asyncio.CancelledError:
+            pass
         finally:
             self._running = False
+            self._active_task = None
 
-    async def close(self) -> None:
-        """Signal the run loop to stop.  Does not ack uncommitted work."""
+    async def close(self, timeout: float = 10.0) -> None:
+        """Signal the run loop to stop and wait for active work.
+
+        Waits up to ``timeout`` seconds for the active run/run_once to
+        finish.  If the work is hung, cancels it and awaits termination.
+        Does not ack uncommitted rows.
+        """
         self._closed.set()
+        task = self._active_task
+        if task is None or task.done():
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except asyncio.TimeoutError:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
+
+    async def _handle_batch_failure(self, entries: list, exc: Exception) -> None:
+        """Group entries by attempts and apply retry or dead-letter."""
+        # Separate entries into retry-eligible and dead-letter groups.
+        retry_groups: dict[int, list] = {}
+        dead_ids: list[int] = []
+        for e in entries:
+            if e.attempts + 1 >= self.max_retries:
+                dead_ids.append(e.id)
+            else:
+                retry_groups.setdefault(e.attempts, []).append(e.id)
+
+        # Dead-letter rows that have exhausted retries.
+        if dead_ids:
+            await asyncio.to_thread(
+                self.queue.dead_letter, dead_ids, str(exc), owner=self.owner,
+            )
+
+        # Retry each group with its own backoff delay.
+        for attempts, ids in retry_groups.items():
+            delay = self._backoff(attempts)
+            await asyncio.to_thread(
+                self.queue.retry, ids, str(exc), delay, owner=self.owner,
+            )
 
     def _backoff(self, attempts: int) -> float:
         """Bounded exponential backoff with optional jitter."""

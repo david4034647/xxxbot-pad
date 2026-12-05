@@ -25,7 +25,8 @@ log = logging.getLogger(__name__)
 _SCHEMA_VERSION = 1
 
 # Matches "wxid_xxx:\n<content>" prefix used by XYBot normalization.
-_SENDER_PREFIX_RE = re.compile(r"^([A-Za-z0-9_\-@]+):\n", re.DOTALL)
+# wxid can contain letters, digits, underscores, hyphens, dots, and @.
+_SENDER_PREFIX_RE = re.compile(r"^([A-Za-z0-9_\-@.]+):\n", re.DOTALL)
 
 
 def _extract_string(value: Any) -> str:
@@ -211,6 +212,7 @@ class ArchiveRepository:
     async def initialize(self) -> None:
         """Open the DB, set pragmas, and run migrations."""
         self._conn = await aiosqlite.connect(self.db_path)
+        self._conn.row_factory = aiosqlite.Row
         await self._conn.execute("PRAGMA journal_mode=WAL")
         await self._conn.execute("PRAGMA busy_timeout=5000")
         await self._conn.execute("PRAGMA foreign_keys=ON")
@@ -323,7 +325,6 @@ class ArchiveRepository:
     async def get_by_event_key(self, event_key: str) -> Optional[dict]:
         db = self._conn
         assert db is not None
-        db.row_factory = aiosqlite.Row
         cur = await db.execute(
             "SELECT * FROM archived_messages WHERE event_key=?", (event_key,)
         )
@@ -346,7 +347,6 @@ class ArchiveRepository:
     ) -> list[dict]:
         db = self._conn
         assert db is not None
-        db.row_factory = aiosqlite.Row
         sql = "SELECT * FROM archived_messages WHERE group_wxid=?"
         params: list[Any] = [group_wxid]
         if start is not None:

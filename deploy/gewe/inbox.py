@@ -167,4 +167,5 @@ def enqueue(event):
         if should_archive:
             archive_queue.enqueue_in_transaction(
                 db, full_key, group_wxid, event, msg, now=now,
+                raw_json=raw_json, norm_json=payload,
             )
