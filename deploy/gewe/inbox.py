@@ -1,9 +1,31 @@
 """Durable GeWe callback inbox shared by the receiver and the bot."""
 import json
+import logging
 import sqlite3
+import time
 from pathlib import Path
 
+try:
+    # Package-style import (deploy.gewe.*).
+    from .archive_config import ArchiveConfig
+    from .archive_queue import ArchiveQueue
+except ImportError:  # pragma: no cover - direct script execution
+    # Standalone receiver direct-script import.
+    import sys as _sys
+    _here = Path(__file__).resolve().parent
+    if str(_here) not in _sys.path:
+        _sys.path.insert(0, str(_here))
+    from archive_config import ArchiveConfig  # type: ignore
+    from archive_queue import ArchiveQueue  # type: ignore
+
+log = logging.getLogger(__name__)
+
 DB = "/var/lib/gewe/inbox.sqlite3"
+
+# Module-level singletons so tests can patch them and so the receiver does
+# not re-read the config file on every single callback beyond mtime checks.
+archive_config = ArchiveConfig()
+archive_queue = ArchiveQueue(db_path=DB)
 
 
 def connect():
@@ -15,6 +37,15 @@ def initialize():
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY, event_key TEXT UNIQUE, payload TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS failures (id INTEGER PRIMARY KEY, attempts INTEGER NOT NULL)")
+    # Initialize the archive queue schema in the same DB.  Failures here
+    # must not break the normal inbox path.
+    try:
+        # Keep archive_queue pointed at the same DB path in case DB was
+        # monkey-patched before initialize().
+        archive_queue.db_path = DB
+        archive_queue.initialize()
+    except Exception as exc:  # pragma: no cover - defensive
+        log.warning("archive queue initialize failed: %s", exc)
 
 
 def secret(name):
@@ -64,10 +95,70 @@ def normalize(event):
     return str(key), msg
 
 
+def _extract_group_wxid(event, msg):
+    """Return the group wxid if this event is a group message, else None."""
+    data = event.get("Data", event.get("data", event))
+    if not isinstance(data, dict):
+        return None
+    from_group = data.get("fromGroup")
+    if isinstance(from_group, str) and from_group:
+        return from_group
+    # v1 group: FromUserName ends with @chatroom.
+    from_user = msg.get("FromUserName", {})
+    if isinstance(from_user, dict):
+        s = from_user.get("string", "")
+        if isinstance(s, str) and s.endswith("@chatroom"):
+            return s
+    return None
+
+
 def enqueue(event):
     item = normalize(event)
-    if item:
-        key, msg = item
-        with connect() as db:
-            db.execute("INSERT OR IGNORE INTO inbox(event_key,payload) VALUES (?,?)",
-                       (secret("app_id") + ":" + key, json.dumps(msg)))
+    if not item:
+        return
+    key, msg = item
+    full_key = secret("app_id") + ":" + key
+    payload = json.dumps(msg, ensure_ascii=False)
+
+    # Decide archive eligibility at receive time using the current config.
+    group_wxid = _extract_group_wxid(event, msg)
+    should_archive = False
+    if group_wxid:
+        try:
+            should_archive = archive_config.should_archive(group_wxid)
+        except Exception as exc:  # pragma: no cover - defensive
+            log.warning("archive config check failed: %s", exc)
+            should_archive = False
+
+    raw_json = None
+    if should_archive:
+        try:
+            raw_json = json.dumps(event, ensure_ascii=False)
+        except Exception as exc:  # pragma: no cover - defensive
+            log.warning("archive raw serialize failed: %s", exc)
+            should_archive = False
+
+    now = time.time()
+    # Single transaction: normal inbox insert + optional archive insert.
+    # Archive failures must not silently drop the normal inbox event.
+    with connect() as db:
+        db.execute(
+            "INSERT OR IGNORE INTO inbox(event_key,payload) VALUES (?,?)",
+            (full_key, payload),
+        )
+        if should_archive:
+            try:
+                db.execute(
+                    """
+                    INSERT OR IGNORE INTO archive_queue
+                        (event_key, group_wxid, raw_payload, normalized_payload,
+                         enqueued_at, attempts, available_at)
+                    VALUES (?, ?, ?, ?, ?, 0, ?)
+                    """,
+                    (full_key, group_wxid, raw_json, payload, now, now),
+                )
+            except sqlite3.Error as exc:
+                # Log and continue; the inbox row above is still committed
+                # because we are inside a single ``with connect()`` block
+                # and have not raised.
+                log.warning("archive enqueue failed for %s: %s", full_key, exc)
