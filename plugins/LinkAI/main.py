@@ -154,6 +154,17 @@ def _is_http_url(text: str) -> bool:
     return True
 
 
+def _is_valid_https_url(url: str) -> bool:
+    """Return True if ``url`` is a well-formed HTTPS URL with a nonempty host."""
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        parsed = urlparse(url)
+    except Exception:  # noqa: BLE001
+        return False
+    return parsed.scheme == "https" and bool(parsed.netloc)
+
+
 def _decode_image_payload(content: Any) -> bytes | None:
     """Decode an XYBot image ``Content`` field into raw bytes.
 
@@ -252,6 +263,7 @@ class LinkAI(PluginBase):
             max_messages=self._max_messages, max_tokens=self._max_tokens
         )
         self._media_store = media_store
+        self._media_store_attempted = media_store is not None
         self._silk_decoder = silk_decoder if silk_decoder is not None else _default_silk_decoder
         self._mp3_to_silk = (
             mp3_to_silk_converter if mp3_to_silk_converter is not None else mp3_to_silk
@@ -328,6 +340,59 @@ class LinkAI(PluginBase):
         return self._dispatcher
 
     # ------------------------------------------------------------------
+    # Production media-store factory
+    # ------------------------------------------------------------------
+
+    def _build_media_store(self) -> Any:
+        """Lazily construct a :class:`TemporaryMediaStore` from GeWe secrets.
+
+        Reads ``/run/gewe/callback_key`` and ``/run/gewe/public_base_url``
+        plus ``GEWE_MEDIA_*`` environment variables.  Returns ``None`` if
+        secrets are missing (media/voice disabled, plain text unaffected).
+        Never starts a server.
+        """
+        try:
+            from pathlib import Path
+
+            def _read_secret(name: str) -> str:
+                return (Path("/run/gewe") / name).read_text().strip()
+
+            callback_key = _read_secret("callback_key")
+            public_base_url = _read_secret("public_base_url")
+        except OSError:
+            logger.info("LinkAI: GeWe media secrets not available; media/voice disabled")
+            return None
+
+        from deploy.gewe.media_store import TemporaryMediaStore
+
+        root = os.environ.get("GEWE_MEDIA_ROOT", "/var/lib/gewe/media")
+        ttl = float(os.environ.get("GEWE_MEDIA_TTL_SECONDS", "3600"))
+        max_bytes = int(os.environ.get("GEWE_MEDIA_MAX_BYTES", str(16 * 1024 * 1024)))
+        return TemporaryMediaStore(
+            root=root,
+            public_base_url=public_base_url,
+            callback_key=callback_key,
+            ttl_seconds=ttl,
+            max_bytes=max_bytes,
+        )
+
+    def _ensure_media_store(self) -> Any:
+        """Return the media store, lazily building it on first use."""
+        if self._media_store is not None:
+            return self._media_store
+        if self._media_store_attempted:
+            return None
+        self._media_store_attempted = True
+        try:
+            self._media_store = self._build_media_store()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "LinkAI: failed to build media store err={}", exc.__class__.__name__
+            )
+            self._media_store = None
+        return self._media_store
+
+    # ------------------------------------------------------------------
     # Conversation keys
     # ------------------------------------------------------------------
 
@@ -358,46 +423,42 @@ class LinkAI(PluginBase):
         return False, text
 
     @staticmethod
-    def _strip_at_mentions(text: str) -> str:
-        """Remove leading ``@name`` mentions from ``text``.
+    def _strip_at_mentions(text: str, bot_nickname: str = "") -> str:
+        """Remove leading ``@name`` mention from ``text``.
 
-        Handles ``@bot query`` (single-token name) and ``@Some Bot Name query``
-        (multi-token name) by consuming tokens until we have seen at least one
-        whitespace-separated token after the ``@``.  We never delete the
-        entire string; if everything looks like a mention we return the
-        original.
+        Strategy (in order):
+        1. If ``bot_nickname`` is known, try exact ``@<nickname>`` removal
+           (handles multi-word nicknames like ``@Some Bot Name``).
+        2. Split once on U+2005 (four-per-em space), which WeChat uses as
+           a mention separator.
+        3. Conservative fallback: remove only the first ``@token`` (up to
+           the first regular space).  Never over-consume query text.
         """
         if not text.startswith("@"):
             return text
-        # Find the first whitespace run; the mention extends at least to it.
-        # WeChat mentions are typically rendered as "@name " where name may
-        # itself contain spaces.  A common convention is that the mention is
-        # followed by a space + the real query.  We use a heuristic: consume
-        # the @-token and any immediately following tokens that do not look
-        # like the start of a query (i.e. we stop at the first token that
-        # contains CJK, punctuation, or a slash-command).
-        tokens = text.split(" ")
-        if not tokens:
-            return text
-        # Always drop the leading @-token.
-        idx = 1
-        # Greedily consume additional tokens that look like part of the name
-        # (pure ASCII alphanumeric / underscore / dash) up to a small bound.
-        while idx < len(tokens) and idx < 4:
-            tok = tokens[idx]
-            if not tok:
-                idx += 1
-                continue
-            if re.fullmatch(r"[A-Za-z0-9_\-]+", tok):
-                idx += 1
-                continue
-            break
-        remainder = " ".join(tokens[idx:]).lstrip()
-        # Safety: if we consumed everything, fall back to dropping only the
-        # first token so we never silently delete the whole query.
-        if not remainder:
-            remainder = " ".join(tokens[1:]).lstrip()
-        return remainder
+
+        # --- Strategy 1: exact bot nickname removal ---
+        if bot_nickname:
+            prefix = "@" + bot_nickname
+            if text.startswith(prefix):
+                remainder = text[len(prefix):]
+                # Strip leading whitespace (regular space, U+2005, etc.).
+                remainder = remainder.lstrip("  \t")
+                return remainder
+
+        # --- Strategy 2: split once on U+2005 ---
+        if " " in text:
+            parts = text.split(" ", 1)
+            # parts[0] is the @mention, parts[1] is the query.
+            return parts[1].lstrip("  \t")
+
+        # --- Strategy 3: conservative single-token fallback ---
+        # Remove only @<first-token> (up to first regular space).
+        space_idx = text.find(" ")
+        if space_idx == -1:
+            # No space at all: the entire text is just "@something".
+            return ""
+        return text[space_idx + 1:].lstrip()
 
     # ------------------------------------------------------------------
     # Reply helpers
@@ -477,7 +538,8 @@ class LinkAI(PluginBase):
             return True
 
         # Strip @ mentions, then optional /ai prefix.
-        cleaned = self._strip_at_mentions(text)
+        bot_nickname = getattr(bot, "nickname", "") or ""
+        cleaned = self._strip_at_mentions(text, bot_nickname=bot_nickname)
         prefixed, remainder = self._strip_prefix(cleaned)
         query = remainder if prefixed else cleaned
         return await self._handle_triggered_text(bot, message, query)
@@ -541,7 +603,9 @@ class LinkAI(PluginBase):
 
         # Image follow-up (or any query with a pending image).
         if pending_image is not None:
-            return await self._do_image_chat(bot, message, key, pending_image, query)
+            return await self._do_image_chat(
+                bot, message, key, pending_image, query, consume_pending=True
+            )
 
         # ----- plain chat -----
         return await self._do_plain_chat(bot, message, key, query)
@@ -583,7 +647,8 @@ class LinkAI(PluginBase):
         pending_image = self._store.get_pending_media(key, _PENDING_IMAGE)
         if pending_image is not None:
             return await self._do_image_chat(
-                bot, message, key, pending_image, self._default_image_prompt
+                bot, message, key, pending_image, self._default_image_prompt,
+                consume_pending=True,
             )
 
         # Nothing pending: usage message.
@@ -667,9 +732,11 @@ class LinkAI(PluginBase):
     # ------------------------------------------------------------------
 
     async def _do_image_chat(
-        self, bot: Any, message: Any, key: str, image_bytes: bytes, prompt: str
+        self, bot: Any, message: Any, key: str, image_bytes: bytes, prompt: str,
+        *, consume_pending: bool = False,
     ) -> bool:
-        if self._media_store is None:
+        media_store = self._ensure_media_store()
+        if media_store is None:
             await self._send_text(bot, message, "图片功能未配置（缺少 media store）。")
             return False
         try:
@@ -681,7 +748,7 @@ class LinkAI(PluginBase):
         # Upload image to media store to get an HTTPS URL.
         try:
             record = await asyncio.to_thread(
-                self._media_store.put,
+                media_store.put,
                 image_bytes,
                 filename="image.png",
                 content_type="image/png",
@@ -691,8 +758,8 @@ class LinkAI(PluginBase):
             await self._send_text(bot, message, "图片上传失败，请稍后再试。")
             return False
         url = getattr(record, "url", "") or ""
-        if not url:
-            await self._send_text(bot, message, "图片上传失败：未获取到 URL。")
+        if not url or not _is_valid_https_url(url):
+            await self._send_text(bot, message, "图片上传失败：未获取到有效的 HTTPS URL。")
             return False
 
         # Build multimodal request.
@@ -721,6 +788,12 @@ class LinkAI(PluginBase):
         except Exception as exc:  # noqa: BLE001
             logger.warning("LinkAI: image dispatch err={}", exc.__class__.__name__)
             return False
+
+        # Consume the pending image after successful follow-up so subsequent
+        # unrelated questions do not attach it again.  On failure we retain
+        # it for retry.
+        if consume_pending:
+            self._store.consume_pending_media(key, _PENDING_IMAGE)
 
         # History stores text-only representation.
         history_text = f"{prompt} [图片]"

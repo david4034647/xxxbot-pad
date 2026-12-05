@@ -819,5 +819,255 @@ class TestMediaStoreMissing(unittest.TestCase):
         self.assertEqual(len(client.chat_calls), 0)
 
 
+class TestAtCleanupExact(unittest.TestCase):
+    """Gap 1: exact @ cleanup tests."""
+
+    def test_at_bot_single_token(self):
+        plugin, client, bot, _ = make_plugin()
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            Content="@bot hello", Ats=["wxid_bot"],
+        )
+        result = run(plugin.handle_at_message(bot, msg))
+        self.assertFalse(result)
+        self.assertEqual(client.chat_calls[0]["messages"][-1]["content"], "hello")
+
+    def test_at_bot_nickname_multi_token(self):
+        plugin, client, bot, _ = make_plugin()
+        bot.nickname = "Some Bot Name"
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            Content="@Some Bot Name hello", Ats=["wxid_bot"],
+        )
+        result = run(plugin.handle_at_message(bot, msg))
+        self.assertFalse(result)
+        self.assertEqual(client.chat_calls[0]["messages"][-1]["content"], "hello")
+
+    def test_at_preserves_ascii_query_words(self):
+        """Normal ASCII query words after @bot must not be consumed."""
+        plugin, client, bot, _ = make_plugin()
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            Content="@bot tell me about python", Ats=["wxid_bot"],
+        )
+        result = run(plugin.handle_at_message(bot, msg))
+        self.assertFalse(result)
+        self.assertEqual(
+            client.chat_calls[0]["messages"][-1]["content"],
+            "tell me about python",
+        )
+
+    def test_at_u2005_split(self):
+        """U+2005 (four-per-em space) is used by WeChat as mention separator."""
+        plugin, client, bot, _ = make_plugin()
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            Content="@bot hello", Ats=["wxid_bot"],
+        )
+        result = run(plugin.handle_at_message(bot, msg))
+        self.assertFalse(result)
+        self.assertEqual(client.chat_calls[0]["messages"][-1]["content"], "hello")
+
+    def test_at_nickname_with_u2005(self):
+        plugin, client, bot, _ = make_plugin()
+        bot.nickname = "Some Bot Name"
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            Content="@Some Bot Name hello", Ats=["wxid_bot"],
+        )
+        result = run(plugin.handle_at_message(bot, msg))
+        self.assertFalse(result)
+        self.assertEqual(client.chat_calls[0]["messages"][-1]["content"], "hello")
+
+
+class TestStalePendingImage(unittest.TestCase):
+    """Gap 2: pending image consumed after one follow-up."""
+
+    def test_private_image_consumed_after_one_followup(self):
+        plugin, client, bot, _ = make_plugin()
+        img_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        # 1. Send image (immediate analysis).
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        run(plugin.handle_image_message(bot, msg))
+        self.assertEqual(len(client.chat_calls), 1)
+        # 2. Follow-up text uses cached image.
+        msg2 = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False, Content="what color?"
+        )
+        run(plugin.handle_text_message(bot, msg2))
+        self.assertEqual(len(client.chat_calls), 2)
+        self.assertIsInstance(client.chat_calls[1]["messages"][-1]["content"], list)
+        # 3. Next unrelated text must NOT include image.
+        msg3 = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False, Content="tell me a joke"
+        )
+        run(plugin.handle_text_message(bot, msg3))
+        self.assertEqual(len(client.chat_calls), 3)
+        # Third call should be plain text, not multimodal.
+        self.assertIsInstance(client.chat_calls[2]["messages"][-1]["content"], str)
+
+    def test_failed_followup_retains_image(self):
+        plugin, client, bot, _ = make_plugin()
+        img_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        run(plugin.handle_image_message(bot, msg))
+        # Make next chat fail.
+        client.chat_error = LinkAIError("boom", status=500)
+        msg2 = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False, Content="what color?"
+        )
+        run(plugin.handle_text_message(bot, msg2))
+        # Image should still be cached for retry.
+        client.chat_error = None
+        msg3 = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False, Content="try again"
+        )
+        run(plugin.handle_text_message(bot, msg3))
+        # Should still have image.
+        self.assertIsInstance(client.chat_calls[-1]["messages"][-1]["content"], list)
+
+    def test_group_image_consumed_after_one_followup(self):
+        plugin, client, bot, _ = make_plugin()
+        img_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        run(plugin.handle_image_message(bot, msg))
+        # Trigger with /ai.
+        msg2 = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            Content="/ai 分析刚才的图片",
+        )
+        run(plugin.handle_text_message(bot, msg2))
+        self.assertEqual(len(client.chat_calls), 1)
+        self.assertIsInstance(client.chat_calls[0]["messages"][-1]["content"], list)
+        # Next /ai should NOT include image.
+        msg3 = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            Content="/ai tell me a joke",
+        )
+        run(plugin.handle_text_message(bot, msg3))
+        self.assertEqual(len(client.chat_calls), 2)
+        self.assertIsInstance(client.chat_calls[1]["messages"][-1]["content"], str)
+
+
+class TestHttpsImageUrl(unittest.TestCase):
+    """Gap 3: enforce HTTPS image URLs."""
+
+    def test_http_url_rejected(self):
+        plugin, client, bot, media_store = make_plugin()
+        media_store.next_url = "http://insecure.example.com/media/cb/tok"
+        img_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        result = run(plugin.handle_image_message(bot, msg))
+        self.assertFalse(result)
+        # No chat call should have been made.
+        self.assertEqual(len(client.chat_calls), 0)
+        # No history mutation.
+        self.assertEqual(plugin._store.history("private:u1"), [])
+
+    def test_empty_url_rejected(self):
+        plugin, client, bot, media_store = make_plugin()
+        media_store.next_url = ""
+        img_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        result = run(plugin.handle_image_message(bot, msg))
+        self.assertFalse(result)
+        self.assertEqual(len(client.chat_calls), 0)
+
+    def test_malformed_url_rejected(self):
+        plugin, client, bot, media_store = make_plugin()
+        media_store.next_url = "not-a-url"
+        img_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        result = run(plugin.handle_image_message(bot, msg))
+        self.assertFalse(result)
+        self.assertEqual(len(client.chat_calls), 0)
+
+
+class TestProductionMediaStoreFactory(unittest.TestCase):
+    """Gap 4: production media-store lazy construction."""
+
+    def test_production_factory_invoked_for_media(self):
+        """When no media_store is injected, the plugin should try to build one."""
+        plugin, client, bot, _ = make_plugin()
+        # Clear the injected media store to simulate production.
+        plugin._media_store = None
+        plugin._media_store_attempted = False
+        plugin._media_store_factory_called = False
+
+        original_factory = plugin._build_media_store
+
+        def tracking_factory():
+            plugin._media_store_factory_called = True
+            return original_factory()
+
+        plugin._build_media_store = tracking_factory
+
+        img_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        run(plugin.handle_image_message(bot, msg))
+        self.assertTrue(plugin._media_store_factory_called)
+
+    def test_missing_secret_disables_media_not_text(self):
+        """Missing /run/gewe secrets should disable media but not plain text."""
+        plugin, client, bot, _ = make_plugin()
+        plugin._media_store = None
+
+        # Simulate missing secrets by making factory return None.
+        plugin._build_media_store = lambda: None
+
+        # Plain text should still work.
+        msg = FakeMessage(FromWxid="u1", SenderWxid="u1", IsGroup=False, Content="hello")
+        result = run(plugin.handle_text_message(bot, msg))
+        self.assertFalse(result)
+        self.assertEqual(len(client.chat_calls), 1)
+
+        # Image should get a safe error.
+        img_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        msg2 = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=3, Content=base64.b64encode(img_bytes).decode(),
+        )
+        result2 = run(plugin.handle_image_message(bot, msg2))
+        self.assertFalse(result2)
+        # No additional chat calls.
+        self.assertEqual(len(client.chat_calls), 1)
+
+    def test_no_server_started_by_factory(self):
+        """The factory must not start any HTTP server."""
+        before = set(threading.enumerate())
+        plugin, client, bot, _ = make_plugin()
+        plugin._media_store = None
+        # Call the factory directly.
+        try:
+            plugin._build_media_store()
+        except Exception:
+            pass  # May fail due to missing secrets; that's fine.
+        after = set(threading.enumerate())
+        new_threads = after - before
+        suspicious = [t for t in new_threads if "asyncio" not in t.name.lower()]
+        self.assertEqual(suspicious, [], f"Factory started threads: {suspicious}")
+
+
 if __name__ == "__main__":
     unittest.main()
