@@ -1069,5 +1069,94 @@ class TestProductionMediaStoreFactory(unittest.TestCase):
         self.assertEqual(suspicious, [], f"Factory started threads: {suspicious}")
 
 
+class TestVoiceFirstFactory(unittest.TestCase):
+    """Voice-first production must build media store before dispatch."""
+
+    def test_voice_first_triggers_media_store_factory(self):
+        """When voice arrives before any image, the dispatcher must still
+        get a media store (via _ensure_media_store) so voice-out works."""
+        plugin, client, bot, _ = make_plugin()
+        # Simulate production: no injected media store.
+        plugin._media_store = None
+        plugin._media_store_attempted = False
+        plugin._media_store_factory_called = False
+
+        original_factory = plugin._build_media_store
+
+        def tracking_factory():
+            plugin._media_store_factory_called = True
+            # Return a fake store so voice dispatch can succeed.
+            return FakeMediaStore()
+
+        plugin._build_media_store = tracking_factory
+
+        msg = FakeMessage(
+            FromWxid="u1", SenderWxid="u1", IsGroup=False,
+            MsgType=34, Content=b"SILK_BYTES",
+        )
+        result = run(plugin.handle_voice_message(bot, msg))
+        self.assertFalse(result)
+        # Factory must have been called for voice dispatch.
+        self.assertTrue(plugin._media_store_factory_called)
+        # Voice-out should have been sent.
+        voice_calls = bot.calls_named("voice")
+        self.assertTrue(voice_calls, "Voice-first should produce voice-out")
+
+    def test_pending_voice_proxy_triggers_factory(self):
+        """Pending voice triggered by text command must also build media store."""
+        plugin, client, bot, _ = make_plugin()
+        plugin._media_store = None
+        plugin._media_store_attempted = False
+        plugin._media_store_factory_called = False
+
+        original_factory = plugin._build_media_store
+
+        def tracking_factory():
+            plugin._media_store_factory_called = True
+            return FakeMediaStore()
+
+        plugin._build_media_store = tracking_factory
+
+        # Cache voice in group.
+        msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            MsgType=34, Content=b"SILK_BYTES",
+        )
+        run(plugin.handle_voice_message(bot, msg))
+        # Factory should NOT have been called yet (group cache only).
+        self.assertFalse(plugin._media_store_factory_called)
+
+        # Trigger with /ai.
+        msg2 = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            Content="/ai 处理刚才的语音",
+        )
+        run(plugin.handle_text_message(bot, msg2))
+        # Factory must have been called for voice dispatch.
+        self.assertTrue(plugin._media_store_factory_called)
+        voice_calls = bot.calls_named("voice")
+        self.assertTrue(voice_calls, "Pending voice should produce voice-out")
+
+    def test_plain_text_does_not_trigger_factory(self):
+        """Plain text must never trigger media store construction."""
+        plugin, client, bot, _ = make_plugin()
+        plugin._media_store = None
+        plugin._media_store_attempted = False
+        plugin._media_store_factory_called = False
+
+        def tracking_factory():
+            plugin._media_store_factory_called = True
+            return FakeMediaStore()
+
+        plugin._build_media_store = tracking_factory
+
+        msg = FakeMessage(FromWxid="u1", SenderWxid="u1", IsGroup=False, Content="hello")
+        result = run(plugin.handle_text_message(bot, msg))
+        self.assertFalse(result)
+        self.assertEqual(len(client.chat_calls), 1)
+        # Factory must NOT have been called.
+        self.assertFalse(plugin._media_store_factory_called)
+
+
 if __name__ == "__main__":
     unittest.main()

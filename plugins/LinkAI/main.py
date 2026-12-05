@@ -329,7 +329,13 @@ class LinkAI(PluginBase):
         )
         return self._client
 
-    def _ensure_dispatcher(self, bot: Any) -> MediaDispatcher:
+    def _ensure_dispatcher(self, bot: Any, message: Any = None) -> MediaDispatcher:
+        # Voice messages (MsgType=34) need a media store for voice-out.
+        # Lazily build it on first voice dispatch so plain text never
+        # triggers media store construction.
+        msg_type = getattr(message, "MsgType", None) if message is not None else None
+        if msg_type == 34:
+            self._ensure_media_store()
         if self._dispatcher is None or self._dispatcher._bot is not bot:
             self._dispatcher = MediaDispatcher(
                 bot=bot,
@@ -481,7 +487,7 @@ class LinkAI(PluginBase):
 
     async def _dispatch(self, bot: Any, message: Any, result: ChatResult) -> None:
         prepared = extract_reply(result)
-        dispatcher = self._ensure_dispatcher(bot)
+        dispatcher = self._ensure_dispatcher(bot, message=message)
         await dispatcher.dispatch(message, prepared)
 
     # ------------------------------------------------------------------
