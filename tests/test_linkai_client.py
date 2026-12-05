@@ -32,11 +32,13 @@ class FakeResponse:
         json_data=None,
         body: bytes = b"",
         json_error: Exception | None = None,
+        content_type: str = "application/json",
     ) -> None:
         self.status = status
         self._json_data = json_data
         self._body = body
         self._json_error = json_error
+        self.content_type = content_type
 
     async def json(self):
         if self._json_error is not None:
@@ -503,6 +505,155 @@ class TestLongErrorMessageCapped(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(LinkAIError) as ctx:
             await client.chat(messages=[{"role": "user", "content": "hi"}])
         self.assertLess(len(str(ctx.exception)), 1000)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for code-review findings (C1, I1, I2)
+# ---------------------------------------------------------------------------
+
+
+class _ConsumingTransport:
+    """Transport that consumes and closes any file-like objects in ``data``.
+
+    Simulates what aiohttp's multipart encoder does: it reads the file to
+    EOF and (on failure) the stream is left in a closed/consumed state. A
+    second attempt with the same stream would see an empty body.
+    """
+
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.calls = []
+        self.seen_file_ids = []
+
+    async def __call__(self, method, path, **kwargs):
+        self.calls.append({"method": method, "path": path, "kwargs": kwargs})
+        data = kwargs.get("data")
+        if isinstance(data, dict) and "file" in data:
+            f = data["file"]
+            # Identity of the file object, to detect reuse across attempts.
+            self.seen_file_ids.append(id(f))
+            # Consume the stream and close it, like a real multipart encoder.
+            try:
+                f.read()
+            finally:
+                f.close()
+        if not self._responses:
+            raise AssertionError("No more scripted responses")
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class TestMultipartRetryRecreatesBody(unittest.IsolatedAsyncioTestCase):
+    """C1: multipart retries must use a fresh BytesIO per attempt."""
+
+    async def test_summarize_file_retry_uses_fresh_file_object(self):
+        responses = [
+            FakeResponse(status=500, json_data={"message": "boom"}),
+            FakeResponse(
+                status=200,
+                json_data={
+                    "code": 200,
+                    "data": {"summary": "s", "summary_id": "sid"},
+                },
+            ),
+        ]
+        transport = _ConsumingTransport(responses)
+        client = make_client(transport)
+
+        result = await client.summarize_file(content=b"PDF", filename="doc.pdf")
+        self.assertEqual(result["summary"], "s")
+        self.assertEqual(len(transport.calls), 2)
+        # Each attempt must have used a DIFFERENT file object; reusing the
+        # same (now-closed) BytesIO would send an empty body on retry.
+        self.assertEqual(len(transport.seen_file_ids), 2)
+        self.assertNotEqual(
+            transport.seen_file_ids[0],
+            transport.seen_file_ids[1],
+            "summarize_file retried with the same closed BytesIO instance",
+        )
+
+    async def test_transcribe_retry_uses_fresh_file_object(self):
+        responses = [
+            FakeResponse(status=500, json_data={"message": "boom"}),
+            FakeResponse(status=200, json_data={"text": "hello"}),
+        ]
+        transport = _ConsumingTransport(responses)
+        client = make_client(transport)
+
+        text = await client.transcribe(b"mp3-bytes", filename="voice.mp3")
+        self.assertEqual(text, "hello")
+        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(len(transport.seen_file_ids), 2)
+        self.assertNotEqual(
+            transport.seen_file_ids[0],
+            transport.seen_file_ids[1],
+            "transcribe retried with the same closed BytesIO instance",
+        )
+
+
+class TestTranscribeApiCodeValidation(unittest.IsolatedAsyncioTestCase):
+    """I1: transcribe must surface API-level errors on HTTP 200."""
+
+    async def test_transcribe_raises_on_api_code_error_http_200(self):
+        response = FakeResponse(
+            status=200,
+            json_data={"code": 401, "message": "invalid api key"},
+        )
+        transport = FakeTransport([response])
+        client = make_client(transport)
+
+        with self.assertRaises(LinkAIError) as ctx:
+            await client.transcribe(b"mp3-bytes")
+        self.assertIn("invalid api key", str(ctx.exception))
+
+
+class TestSynthesizeJsonErrorDetection(unittest.IsolatedAsyncioTestCase):
+    """I2: synthesize must not return JSON error bodies as audio."""
+
+    async def test_synthesize_raises_on_json_error_body_with_content_type(self):
+        # Server returns HTTP 200 with a JSON error body and a JSON content-type.
+        response = FakeResponse(
+            status=200,
+            body=b'{"code": 400, "message": "bad voice"}',
+            content_type="application/json",
+        )
+        transport = FakeTransport([response])
+        client = make_client(transport)
+
+        with self.assertRaises(LinkAIError) as ctx:
+            await client.synthesize("hello")
+        self.assertIn("bad voice", str(ctx.exception))
+
+    async def test_synthesize_raises_on_json_error_body_without_content_type(self):
+        # Even without a JSON content-type, a body that parses as a JSON object
+        # with an API-level error code must not be returned as audio.
+        response = FakeResponse(
+            status=200,
+            body=b'{"code": 500, "message": "tts exploded"}',
+            content_type="application/octet-stream",
+        )
+        transport = FakeTransport([response])
+        client = make_client(transport)
+
+        with self.assertRaises(LinkAIError) as ctx:
+            await client.synthesize("hello")
+        self.assertIn("tts exploded", str(ctx.exception))
+
+    async def test_synthesize_still_returns_binary_audio(self):
+        # Sanity check: real audio bytes (not JSON) are returned unchanged.
+        audio_bytes = b"\xff\xfb\x90\x00BINARYAUDIO"
+        response = FakeResponse(
+            status=200,
+            body=audio_bytes,
+            content_type="audio/mpeg",
+        )
+        transport = FakeTransport([response])
+        client = make_client(transport)
+
+        result = await client.synthesize("hello")
+        self.assertEqual(result, audio_bytes)
 
 
 if __name__ == "__main__":

@@ -21,12 +21,6 @@ import aiohttp
 # Cap server-supplied error text so we never log or raise huge payloads.
 _MAX_ERROR_TEXT = 500
 
-# Statuses that are worth retrying (transient server-side issues).
-_RETRYABLE_STATUS = {500, 502, 503, 504}
-
-# Deterministic client errors that must NOT be retried.
-_NO_RETRY_STATUS = {400, 401, 402, 403, 404, 405, 406, 409, 410, 422, 429}
-
 
 class LinkAIError(Exception):
     """Raised for any LinkAI API failure.
@@ -148,13 +142,39 @@ class LinkAIClient:
 
         Retries only on network errors, timeouts, and HTTP >=500. Deterministic
         4xx responses and JSON parse errors are NOT retried.
+
+        For multipart uploads whose body contains file-like objects that are
+        consumed/closed by the transport, use :meth:`_request_with_factory`
+        so each attempt gets a fresh body.
         """
         kwargs.setdefault("headers", self._headers())
+
+        async def _attempt():
+            return await self._transport(method, path, **kwargs)
+
+        return await self._run_with_retries(_attempt)
+
+    async def _request_with_factory(self, method: str, path: str, kwargs_factory):
+        """Like :meth:`_request` but builds kwargs fresh per attempt.
+
+        ``kwargs_factory`` is a zero-arg callable returning the kwargs dict
+        for one attempt. Use this for multipart bodies that contain
+        file-like objects: each attempt gets a brand-new stream.
+        """
+
+        async def _attempt():
+            kwargs = kwargs_factory()
+            kwargs.setdefault("headers", self._headers())
+            return await self._transport(method, path, **kwargs)
+
+        return await self._run_with_retries(_attempt)
+
+    async def _run_with_retries(self, attempt_fn):
         last_error: LinkAIError | None = None
 
         for attempt in range(1, self.max_retries + 1):
             try:
-                response = await self._transport(method, path, **kwargs)
+                response = await attempt_fn()
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 last_error = LinkAIError(
                     _scrub(_safe_text(exc) or exc.__class__.__name__, self.api_key),
@@ -302,23 +322,36 @@ class LinkAIClient:
 
         Returns the ``data`` dict from the API response, which contains at
         least ``summary`` and ``summary_id`` on success.
+
+        A fresh ``BytesIO`` is created per retry attempt so a consumed or
+        closed stream is never reused.
         """
-        # Use a fresh BytesIO so the caller's buffer is never shared or closed.
-        file_obj = io.BytesIO(content)
-        data = {
-            "file": file_obj,
-            "name": filename,
-            "app_code": app_code if app_code is not None else self.app_code,
-        }
+        effective_app_code = app_code if app_code is not None else self.app_code
+        opened: list[io.BytesIO] = []
+
+        def _build_kwargs():
+            file_obj = io.BytesIO(content)
+            opened.append(file_obj)
+            return {
+                "data": {
+                    "file": file_obj,
+                    "name": filename,
+                    "app_code": effective_app_code,
+                }
+            }
+
         try:
-            response = await self._request("POST", "/v1/summary/file", data=data)
+            response = await self._request_with_factory(
+                "POST", "/v1/summary/file", _build_kwargs
+            )
             payload = await self._parse_json(response)
             self._check_api_code(payload)
         finally:
-            try:
-                file_obj.close()
-            except Exception:  # noqa: BLE001
-                pass
+            for f in opened:
+                try:
+                    f.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
         result = payload.get("data")
         if not isinstance(result, dict):
@@ -367,18 +400,37 @@ class LinkAIClient:
         return result
 
     async def transcribe(self, content: bytes, filename: str = "voice.mp3") -> str:
-        file_obj = io.BytesIO(content)
-        data = {"file": file_obj, "model": "whisper-1", "name": filename}
+        """Transcribe audio bytes to text.
+
+        A fresh ``BytesIO`` is created per retry attempt so a consumed or
+        closed stream is never reused. API-level errors on HTTP 200 are
+        surfaced via :meth:`_check_api_code`.
+        """
+        opened: list[io.BytesIO] = []
+
+        def _build_kwargs():
+            file_obj = io.BytesIO(content)
+            opened.append(file_obj)
+            return {
+                "data": {
+                    "file": file_obj,
+                    "model": "whisper-1",
+                    "name": filename,
+                }
+            }
+
         try:
-            response = await self._request(
-                "POST", "/v1/audio/transcriptions", data=data
+            response = await self._request_with_factory(
+                "POST", "/v1/audio/transcriptions", _build_kwargs
             )
             payload = await self._parse_json(response)
+            self._check_api_code(payload)
         finally:
-            try:
-                file_obj.close()
-            except Exception:  # noqa: BLE001
-                pass
+            for f in opened:
+                try:
+                    f.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
         text = payload.get("text")
         if not isinstance(text, str):
@@ -410,7 +462,47 @@ class LinkAIClient:
                 "empty speech response body",
                 status=getattr(response, "status", None),
             )
+
+        # Defend against HTTP 200 responses that carry a JSON error body
+        # instead of audio bytes. Two signals:
+        #   1. Content-Type indicates JSON.
+        #   2. The body parses as a JSON object with an API-level error code.
+        content_type = (getattr(response, "content_type", "") or "").lower()
+        looks_like_json_ct = "json" in content_type
+        if looks_like_json_ct or self._body_looks_like_json_error(audio):
+            payload = self._try_parse_json_bytes(audio)
+            if isinstance(payload, dict):
+                # Surface API-level error if present.
+                self._check_api_code(payload)
+                # Even without an explicit error code, a JSON body is not
+                # valid audio; reject it.
+                if looks_like_json_ct:
+                    raise LinkAIError(
+                        "speech endpoint returned JSON instead of audio",
+                        status=getattr(response, "status", None),
+                    )
         return audio
+
+    @staticmethod
+    def _body_looks_like_json_error(body: bytes) -> bool:
+        """Heuristic: body starts with ``{`` and parses to a dict with code!=200."""
+        stripped = body.lstrip()
+        if not stripped.startswith(b"{"):
+            return False
+        payload = LinkAIClient._try_parse_json_bytes(body)
+        if not isinstance(payload, dict):
+            return False
+        code = payload.get("code")
+        return code is not None and code != 200
+
+    @staticmethod
+    def _try_parse_json_bytes(body: bytes):
+        try:
+            import json as _json
+
+            return _json.loads(body.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return None
 
 
 class _BufferedResponse:
