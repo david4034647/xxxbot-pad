@@ -987,16 +987,19 @@ class LinkAI(PluginBase):
         key = self._key_for(message)
         is_group = bool(getattr(message, "IsGroup", False))
 
-        # Cache the image for follow-up.
-        self._store.set_pending_media(key, _PENDING_IMAGE, image_bytes, self._image_cache_seconds)
-
-        if is_group:
-            # Group: cache only, no API call.
-            return False
-
-        # Private: immediate analysis.
+        # ALL pending-media writes happen inside the per-key lock to avoid
+        # races with follow-up consumption.  For private immediate processing
+        # the cache+processing occur in one critical section.
         lock = self._store.lock(key)
         async with lock:
+            # Cache the image for follow-up.
+            self._store.set_pending_media(key, _PENDING_IMAGE, image_bytes, self._image_cache_seconds)
+
+            if is_group:
+                # Group: cache only, no API call.
+                return False
+
+            # Private: immediate analysis (already holding the lock).
             return await self._do_image_chat(
                 bot, message, key, image_bytes, self._default_image_prompt
             )
@@ -1032,14 +1035,15 @@ class LinkAI(PluginBase):
         key = self._key_for(message)
         is_group = bool(getattr(message, "IsGroup", False))
 
-        if is_group:
-            # Group: cache only.
-            self._store.set_pending_media(key, _PENDING_VOICE, voice_bytes, _PENDING_TTL)
-            return False
-
-        # Private: immediate transcribe + chat.
+        # ALL pending-media writes happen inside the per-key lock.
         lock = self._store.lock(key)
         async with lock:
+            if is_group:
+                # Group: cache only.
+                self._store.set_pending_media(key, _PENDING_VOICE, voice_bytes, _PENDING_TTL)
+                return False
+
+            # Private: immediate transcribe + chat (already holding the lock).
             return await self._do_voice_chat(bot, message, key, voice_bytes)
 
     # ------------------------------------------------------------------
@@ -1070,12 +1074,13 @@ class LinkAI(PluginBase):
         is_group = bool(getattr(message, "IsGroup", False))
         payload = {"content": content, "filename": filename}
 
-        if is_group:
-            self._store.set_pending_media(key, _PENDING_FILE, payload, _PENDING_TTL)
-            return False
-
+        # ALL pending-media writes happen inside the per-key lock.
         lock = self._store.lock(key)
         async with lock:
+            if is_group:
+                self._store.set_pending_media(key, _PENDING_FILE, payload, _PENDING_TTL)
+                return False
+
             return await self._do_summarize_file(bot, message, key, payload)
 
     # ------------------------------------------------------------------
@@ -1099,12 +1104,13 @@ class LinkAI(PluginBase):
         key = self._key_for(message)
         is_group = bool(getattr(message, "IsGroup", False))
 
-        if is_group:
-            self._store.set_pending_media(key, _PENDING_LINK, url, _PENDING_TTL)
-            return False
-
+        # ALL pending-media writes happen inside the per-key lock.
         lock = self._store.lock(key)
         async with lock:
+            if is_group:
+                self._store.set_pending_media(key, _PENDING_LINK, url, _PENDING_TTL)
+                return False
+
             return await self._do_summarize_url(bot, message, key, url)
 
     @staticmethod

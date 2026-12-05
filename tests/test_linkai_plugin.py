@@ -1584,5 +1584,257 @@ class TestNoBroadImportFallback(unittest.TestCase):
         )
 
 
+class TestConcurrencyRace(unittest.TestCase):
+    """Regression tests for same-key media handler races.
+
+    When an old media handler is paused (e.g. waiting for API) and a newer
+    media handler replaces the pending payload, the old handler must NOT
+    consume the newer payload when it resumes.  All pending-media writes
+    must happen inside the same per-key lock as follow-up consumption.
+    """
+
+    def test_old_image_does_not_consume_newer_image(self):
+        """Old private image handler paused; newer image arrives; old must
+        not consume the newer image's pending payload."""
+        plugin, client, bot, _ = make_plugin()
+        key = "private:u1"
+
+        old_img = b"\x89PNG\r\n\x1a\n" + b"OLD" * 30
+        new_img = b"\x89PNG\r\n\x1a\n" + b"NEW" * 30
+
+        # Track which image bytes are uploaded.
+        uploaded_images = []
+        original_put = plugin._media_store.put
+
+        def tracking_put(data, **kwargs):
+            uploaded_images.append(data)
+            return original_put(data, **kwargs)
+
+        plugin._media_store.put = tracking_put
+
+        # Gate to pause the old image's chat call.
+        gate = asyncio.Event()
+        chat_call_count = [0]
+
+        original_chat = client.chat
+
+        async def gated_chat(messages, file_id=None):
+            chat_call_count[0] += 1
+            if chat_call_count[0] == 1:
+                # First call (old image): pause until released.
+                await gate.wait()
+            return await original_chat(messages, file_id=file_id)
+
+        client.chat = gated_chat
+
+        async def scenario():
+            # Start old image handler (will pause in chat).
+            old_msg = FakeMessage(
+                FromWxid="u1", SenderWxid="u1", IsGroup=False,
+                MsgType=3, Content=base64.b64encode(old_img).decode(),
+            )
+            old_task = asyncio.create_task(plugin.handle_image_message(bot, old_msg))
+            # Let the old handler reach the chat call.
+            await asyncio.sleep(0.05)
+
+            # Start newer image handler (should complete immediately).
+            new_msg = FakeMessage(
+                FromWxid="u1", SenderWxid="u1", IsGroup=False,
+                MsgType=3, Content=base64.b64encode(new_img).decode(),
+            )
+            new_task = asyncio.create_task(plugin.handle_image_message(bot, new_msg))
+            # Let the new handler finish.
+            await asyncio.sleep(0.05)
+
+            # Release the old handler.
+            gate.set()
+            await asyncio.gather(old_task, new_task)
+
+        run(scenario())
+
+        # Both images should have been uploaded.
+        self.assertEqual(len(uploaded_images), 2)
+        # The old image should have been uploaded first (it started first).
+        self.assertEqual(uploaded_images[0], old_img)
+        # The new image should have been uploaded second.
+        self.assertEqual(uploaded_images[1], new_img)
+
+    def test_old_voice_does_not_consume_newer_voice(self):
+        """Old private voice handler paused; newer voice arrives; old must
+        not consume the newer voice's pending payload."""
+        plugin, client, bot, _ = make_plugin()
+
+        old_voice = b"OLD_SILK_BYTES"
+        new_voice = b"NEW_SILK_BYTES"
+
+        # Track transcribe calls.
+        transcribed = []
+        original_transcribe = client.transcribe
+
+        async def tracking_transcribe(content, filename="voice.mp3"):
+            transcribed.append(content)
+            return await original_transcribe(content, filename=filename)
+
+        client.transcribe = tracking_transcribe
+
+        # Gate to pause the old voice's chat call.
+        gate = asyncio.Event()
+        chat_call_count = [0]
+
+        original_chat = client.chat
+
+        async def gated_chat(messages, file_id=None):
+            chat_call_count[0] += 1
+            if chat_call_count[0] == 1:
+                await gate.wait()
+            return await original_chat(messages, file_id=file_id)
+
+        client.chat = gated_chat
+
+        async def scenario():
+            old_msg = FakeMessage(
+                FromWxid="u1", SenderWxid="u1", IsGroup=False,
+                MsgType=34, Content=old_voice,
+            )
+            old_task = asyncio.create_task(plugin.handle_voice_message(bot, old_msg))
+            await asyncio.sleep(0.05)
+
+            new_msg = FakeMessage(
+                FromWxid="u1", SenderWxid="u1", IsGroup=False,
+                MsgType=34, Content=new_voice,
+            )
+            new_task = asyncio.create_task(plugin.handle_voice_message(bot, new_msg))
+            await asyncio.sleep(0.05)
+
+            gate.set()
+            await asyncio.gather(old_task, new_task)
+
+        run(scenario())
+
+        # Both voices should have been transcribed.
+        self.assertEqual(len(transcribed), 2)
+
+    def test_group_cache_only_inside_lock(self):
+        """Group cache-only handlers must also use the per-key lock."""
+        plugin, client, bot, _ = make_plugin()
+        key = "group:g1@chatroom:u1"
+
+        old_img = b"\x89PNG\r\n\x1a\n" + b"OLD" * 30
+        new_img = b"\x89PNG\r\n\x1a\n" + b"NEW" * 30
+
+        # Send old group image (cache only).
+        old_msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            MsgType=3, Content=base64.b64encode(old_img).decode(),
+        )
+        run(plugin.handle_image_message(bot, old_msg))
+
+        # Send new group image (cache only, replaces old).
+        new_msg = FakeMessage(
+            FromWxid="g1@chatroom", SenderWxid="u1", IsGroup=True,
+            MsgType=3, Content=base64.b64encode(new_img).decode(),
+        )
+        run(plugin.handle_image_message(bot, new_msg))
+
+        # The pending image should be the NEW one.
+        pending = plugin._store.get_pending_media(key, "image")
+        self.assertEqual(pending, new_img)
+
+    def test_old_file_does_not_consume_newer_file(self):
+        """Old private file handler paused; newer file arrives; old must
+        not consume the newer file's pending payload."""
+        plugin, client, bot, _ = make_plugin()
+
+        old_file = b"OLD_PDF_BYTES"
+        new_file = b"NEW_PDF_BYTES"
+
+        # Track summarize_file calls and gate the first one.
+        summarized = []
+        gate = asyncio.Event()
+        call_count = [0]
+        original_summarize = client.summarize_file
+
+        async def gated_summarize(content, filename, app_code=None):
+            call_count[0] += 1
+            summarized.append(content)
+            if call_count[0] == 1:
+                await gate.wait()
+            return await original_summarize(content, filename, app_code=app_code)
+
+        client.summarize_file = gated_summarize
+
+        async def scenario():
+            old_msg = FakeMessage(
+                FromWxid="u1", SenderWxid="u1", IsGroup=False,
+                MsgType=49, File=old_file, Filename="old.pdf",
+            )
+            old_task = asyncio.create_task(plugin.handle_file_message(bot, old_msg))
+            await asyncio.sleep(0.05)
+
+            new_msg = FakeMessage(
+                FromWxid="u1", SenderWxid="u1", IsGroup=False,
+                MsgType=49, File=new_file, Filename="new.pdf",
+            )
+            new_task = asyncio.create_task(plugin.handle_file_message(bot, new_msg))
+            await asyncio.sleep(0.05)
+
+            gate.set()
+            await asyncio.gather(old_task, new_task)
+
+        run(scenario())
+
+        # Both files should have been summarized.
+        self.assertEqual(len(summarized), 2)
+
+    def test_old_article_does_not_consume_newer_article(self):
+        """Old private article handler paused; newer article arrives; old must
+        not consume the newer article's pending payload."""
+        plugin, client, bot, _ = make_plugin()
+
+        old_url = "https://example.com/old"
+        new_url = "https://example.com/new"
+
+        def _article_xml(url):
+            return f'<msg><appmsg><type>5</type><title>T</title><url>{url}</url></appmsg></msg>'
+
+        # Track summarize_url calls and gate the first one.
+        summarized = []
+        gate = asyncio.Event()
+        call_count = [0]
+        original_summarize = client.summarize_url
+
+        async def gated_summarize(url):
+            call_count[0] += 1
+            summarized.append(url)
+            if call_count[0] == 1:
+                await gate.wait()
+            return await original_summarize(url)
+
+        client.summarize_url = gated_summarize
+
+        async def scenario():
+            old_msg = FakeMessage(
+                FromWxid="u1", SenderWxid="u1", IsGroup=False,
+                MsgType=49, Content=_article_xml(old_url),
+            )
+            old_task = asyncio.create_task(plugin.handle_article_message(bot, old_msg))
+            await asyncio.sleep(0.05)
+
+            new_msg = FakeMessage(
+                FromWxid="u1", SenderWxid="u1", IsGroup=False,
+                MsgType=49, Content=_article_xml(new_url),
+            )
+            new_task = asyncio.create_task(plugin.handle_article_message(bot, new_msg))
+            await asyncio.sleep(0.05)
+
+            gate.set()
+            await asyncio.gather(old_task, new_task)
+
+        run(scenario())
+
+        # Both URLs should have been summarized.
+        self.assertEqual(len(summarized), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
