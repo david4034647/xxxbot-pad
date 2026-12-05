@@ -129,10 +129,12 @@ class GroupArchiveService:
         # Also ack any skipped private entries.
         ids.extend(e.id for e in entries if e.id not in valid_ids)
         await asyncio.to_thread(self.queue.ack, ids, owner=self.owner)
+        media_jobs = await self.repository.committed_media_jobs(mapping.values())
         return {
             "claimed": len(entries),
             "inserted": len(mapping),
             "mapping": mapping,
+            "media_jobs": media_jobs,
         }
 
     async def run(self) -> None:

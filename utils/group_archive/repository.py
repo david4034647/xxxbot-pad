@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,7 +23,7 @@ import aiosqlite
 
 log = logging.getLogger(__name__)
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 
 # Matches "wxid_xxx:\n<content>" prefix used by XYBot normalization.
 # wxid can contain letters, digits, underscores, hyphens, dots, and @.
@@ -261,7 +262,41 @@ class ArchiveRepository:
                     ON archived_messages(new_msg_id);
                 """
             )
-            await db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+            await db.execute("PRAGMA user_version=1")
+            await db.commit()
+        if version < 2:
+            await db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS archived_media (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id INTEGER NOT NULL REFERENCES archived_messages(id),
+                    kind TEXT NOT NULL CHECK(kind IN ('image', 'voice', 'file')),
+                    filename TEXT NOT NULL,
+                    mime_type TEXT,
+                    extension TEXT,
+                    size_bytes INTEGER,
+                    sha256 TEXT,
+                    storage_path TEXT,
+                    remote_url TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(status IN ('pending', 'downloading', 'done', 'failed')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_retry_at REAL,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    downloaded_at TEXT,
+                    UNIQUE(message_id, kind, filename)
+                );
+                CREATE INDEX IF NOT EXISTS idx_archived_media_due
+                    ON archived_media(status, next_retry_at);
+                CREATE INDEX IF NOT EXISTS idx_archived_media_message
+                    ON archived_media(message_id);
+                CREATE INDEX IF NOT EXISTS idx_archived_media_sha256
+                    ON archived_media(sha256);
+                """
+            )
+            await db.execute("PRAGMA user_version=2")
             await db.commit()
 
     # ------------------------------------------------------------------
@@ -312,11 +347,116 @@ class ArchiveRepository:
                     existing = await fetch.fetchone()
                     if existing:
                         mapping[r["event_key"]] = existing[0]
+                kind = {3: "image", 34: "voice"}.get(r["msg_type"])
+                if r["msg_type"] == 49 and r["app_msg_type"] == 6:
+                    kind = "file"
+                if kind:
+                    filename = "attachment"
+                    extension = None
+                    if kind == "file":
+                        filename = "file"
+                        try:
+                            appmsg = ET.fromstring(r["raw_content"]).find("appmsg")
+                            title_el = appmsg.find("title") if appmsg is not None else None
+                            filename = (title_el.text or "").strip() or "file" if title_el is not None else "file"
+                            attach = appmsg.find("appattach") if appmsg is not None else None
+                            ext_el = attach.find("fileext") if attach is not None else None
+                            extension = (ext_el.text or "").strip() or None
+                        except (ET.ParseError, AttributeError):
+                            pass
+                    now = _now_utc_iso()
+                    await db.execute(
+                        """INSERT OR IGNORE INTO archived_media
+                        (message_id, kind, filename, extension, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)""",
+                        (mapping[r["event_key"]], kind, filename, extension, now, now),
+                    )
             await db.commit()
         except Exception:
             await db.rollback()
             raise
         return mapping
+
+    # ------------------------------------------------------------------
+    # Media jobs
+    # ------------------------------------------------------------------
+
+    async def committed_media_jobs(self, message_ids: Iterable[int]) -> list[dict]:
+        ids = list(message_ids)
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        cur = await self._connect().execute(
+            f"""SELECT m.*, a.event_key, a.raw_payload, a.normalized_payload
+            FROM archived_media m JOIN archived_messages a ON a.id=m.message_id
+            WHERE m.message_id IN ({placeholders}) AND m.status='pending'""", ids,
+        )
+        return [self._media_dict(row) for row in await cur.fetchall()]
+
+    @staticmethod
+    def _media_dict(row: aiosqlite.Row) -> dict:
+        result = dict(row)
+        for column, key in (("raw_payload", "raw"), ("normalized_payload", "normalized")):
+            try:
+                result[key] = json.loads(result[column])
+            except (TypeError, ValueError):
+                result[key] = {}
+        return result
+
+    async def due_media_jobs(self, limit: int = 100, now: Optional[float] = None) -> list[dict]:
+        now = time.time() if now is None else now
+        cur = await self._connect().execute(
+            """SELECT m.*, a.event_key, a.raw_payload, a.normalized_payload
+            FROM archived_media m JOIN archived_messages a ON a.id=m.message_id
+            WHERE (m.status='pending' OR (m.status='failed' AND m.next_retry_at IS NOT NULL
+                  AND m.next_retry_at<=?))
+            ORDER BY m.id LIMIT ?""", (now, limit),
+        )
+        return [self._media_dict(row) for row in await cur.fetchall()]
+
+    async def get_media(self, media_id: int) -> Optional[dict]:
+        cur = await self._connect().execute("SELECT * FROM archived_media WHERE id=?", (media_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def mark_media_downloading(self, media_id: int) -> bool:
+        cur = await self._connect().execute(
+            """UPDATE archived_media SET status='downloading', updated_at=?
+            WHERE id=? AND status IN ('pending', 'failed')""",
+            (_now_utc_iso(), media_id),
+        )
+        await self._connect().commit()
+        return cur.rowcount == 1
+
+    async def complete_media(self, media_id: int, record: dict) -> None:
+        now = _now_utc_iso()
+        await self._connect().execute(
+            """UPDATE archived_media SET status='done', filename=?, mime_type=?,
+            extension=?, size_bytes=?, sha256=?, storage_path=?, last_error=NULL,
+            next_retry_at=NULL, updated_at=?, downloaded_at=? WHERE id=?""",
+            (record.get("filename", "attachment"), record.get("mime_type"),
+             record.get("extension"), record.get("size_bytes"), record.get("sha256"),
+             record.get("storage_path"), now, now, media_id),
+        )
+        await self._connect().commit()
+
+    async def fail_media(self, media_id: int, error: str, retry_at: Optional[float]) -> None:
+        await self._connect().execute(
+            """UPDATE archived_media SET status='failed', attempts=attempts+1,
+            next_retry_at=?, last_error=?, updated_at=? WHERE id=?""",
+            (retry_at, str(error)[:2000], _now_utc_iso(), media_id),
+        )
+        await self._connect().commit()
+
+    async def recover_media_jobs(self) -> int:
+        cur = await self._connect().execute(
+            """UPDATE archived_media SET status='pending', next_retry_at=NULL, updated_at=?
+            WHERE status='downloading' OR (status='failed' AND next_retry_at IS NOT NULL
+                 AND next_retry_at<=?)""",
+            (_now_utc_iso(), time.time()),
+        )
+        await self._connect().commit()
+        return cur.rowcount
 
     # ------------------------------------------------------------------
     # Query helpers

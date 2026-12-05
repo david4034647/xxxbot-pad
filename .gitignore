@@ -239,3 +239,4 @@ admin/admin_server_status.txt
 plugins/YujieSajiao/cache/
 **/config.toml.bak
 backup_*/
+data/group_archive/

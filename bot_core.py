@@ -502,6 +502,63 @@ async def bot_core():
     return await run_connected_bot(bot, config)
 
 
+class GroupArchiveRuntime:
+    def __init__(self, repository, writer, media, tasks):
+        self.repository = repository
+        self.writer = writer
+        self.media = media
+        self.tasks = tasks
+
+    async def close(self, timeout=10.0):
+        await asyncio.gather(self.writer.close(timeout), self.media.close(timeout))
+        done, pending = await asyncio.wait(self.tasks, timeout=timeout)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await self.repository.close()
+
+
+async def start_group_archive(config, bot, root=None):
+    """Start GeWe archive tasks independently of plugins and LinkAI."""
+    section = config.get("GroupArchive", {})
+    if config.get("Protocol", {}).get("version") != "gewe" or not section.get("enabled", False):
+        return None
+    from deploy.gewe import inbox
+    from utils.group_archive.media import ArchiveMediaService, MediaStorage
+    from utils.group_archive.repository import ArchiveRepository
+    from utils.group_archive.service import GroupArchiveService
+
+    root = Path(root) if root is not None else Path(__file__).resolve().parent
+    db_path = Path(section.get("db-path", "data/group_archive/messages.db"))
+    media_dir = Path(section.get("media-dir", "data/group_archive/media"))
+    if not db_path.is_absolute():
+        db_path = root / db_path
+    if not media_dir.is_absolute():
+        media_dir = root / media_dir
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    inbox.DB = str(db_path)
+    inbox.archive_queue.db_path = str(db_path)
+    inbox.initialize()
+    repository = ArchiveRepository(db_path)
+    await repository.initialize()
+    storage = MediaStorage(media_dir, section.get("max-media-bytes", 104857600))
+    writer = GroupArchiveService(
+        queue=inbox.archive_queue, repository=repository,
+        batch_size=section.get("batch-size", 200),
+        flush_interval_ms=section.get("flush-interval-ms", 1000),
+    )
+    media = ArchiveMediaService(
+        repository, bot, storage,
+        concurrency=section.get("media-download-concurrency", 4),
+        max_attempts=section.get("media-max-attempts", 5),
+        base_backoff_seconds=section.get("media-base-backoff-seconds", 1.0),
+        flush_interval_ms=section.get("flush-interval-ms", 1000),
+    )
+    tasks = (asyncio.create_task(writer.run()), asyncio.create_task(media.run()))
+    return GroupArchiveRuntime(repository, writer, media, tasks)
+
+
 async def run_connected_bot(bot, config):
     logger.success("登录成功")
 
@@ -595,8 +652,15 @@ async def run_connected_bot(bot, config):
     # ========== 开始接受消息 ========== #
 
     if config.get("Protocol", {}).get("version") == "gewe":
+        archive_runtime = None
+        if config.get("GroupArchive", {}).get("enabled", False):
+            archive_runtime = await start_group_archive(config, bot)
         update_bot_status("ready", "GeWe 节点在线，等待微信回调")
-        await bot.consume(xybot)
+        try:
+            await bot.consume(xybot)
+        finally:
+            if archive_runtime is not None:
+                await archive_runtime.close()
         return xybot
 
     # 先接受堆积消息
