@@ -68,13 +68,19 @@ class GroupArchiveService:
     # Public API
     # ------------------------------------------------------------------
 
-    async def run_once(self) -> dict:
+    async def run_once(self, *, include_media_jobs: bool = True) -> dict:
         """Claim one batch, insert into repository, ack on success.
 
         Returns a dict with ``claimed``, ``inserted``, and ``mapping``
         (event_key -> archived message id).  On DB failure the rows are
         scheduled for retry with bounded exponential backoff (grouped by
         attempts) or dead-lettered if max_retries is exceeded.
+
+        ``include_media_jobs`` controls whether ``committed_media_jobs`` is
+        queried after a successful insert.  Production writer loops that
+        do not consume media jobs inline can pass ``False`` to avoid an
+        unnecessary DB query per batch.  Defaults to ``True`` for backward
+        compatibility.
         """
         entries = await asyncio.to_thread(
             self.queue.claim_batch,
@@ -129,13 +135,14 @@ class GroupArchiveService:
         # Also ack any skipped private entries.
         ids.extend(e.id for e in entries if e.id not in valid_ids)
         await asyncio.to_thread(self.queue.ack, ids, owner=self.owner)
-        media_jobs = await self.repository.committed_media_jobs(mapping.values())
-        return {
+        result = {
             "claimed": len(entries),
             "inserted": len(mapping),
             "mapping": mapping,
-            "media_jobs": media_jobs,
         }
+        if include_media_jobs:
+            result["media_jobs"] = await self.repository.committed_media_jobs(mapping.values())
+        return result
 
     async def run(self) -> None:
         """Main loop: drain backlog, then wait for next due / flush interval."""
@@ -146,19 +153,23 @@ class GroupArchiveService:
         self._active_task = asyncio.current_task()
         try:
             while not self._closed.is_set():
-                result = await self.run_once()
+                # Production writer loop does not consume media jobs inline;
+                # the ArchiveMediaService polls them independently.  Skip
+                # the committed_media_jobs query to avoid unnecessary DB work.
+                result = await self.run_once(include_media_jobs=False)
                 if result["claimed"] > 0 and result["inserted"] > 0:
                     # Drain backlog immediately.
                     continue
                 # Idle: wait for flush interval or next due row.
-                # Always wait at least the flush interval to avoid busy-spin
-                # when rows are locked by another owner.
+                # Early wake for imminent due rows; anti-spin floor of 50ms.
+                # When rows are locked by another owner (next_due in the past
+                # but we claimed 0), keep the full flush wait to avoid spin.
                 wait = self.flush_interval_ms / 1000.0
                 next_due = await asyncio.to_thread(self.queue.next_due)
                 if next_due is not None:
                     delta = next_due - time.time()
                     if delta > 0:
-                        wait = max(wait, min(wait, delta))
+                        wait = max(0.05, min(wait, delta))
                     # If next_due is in the past but we claimed 0 rows,
                     # rows are locked by another owner; keep flush wait.
                 try:

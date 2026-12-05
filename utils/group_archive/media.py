@@ -107,8 +107,10 @@ class ArchiveMediaService:
         jobs = await self.repository.due_media_jobs(self.batch_size)
         tasks = [asyncio.create_task(self._process(job)) for job in jobs]
         self._active.update(tasks)
-        results = await asyncio.gather(*tasks) if tasks else []
-        self._active.difference_update(tasks)
+        try:
+            results = await asyncio.gather(*tasks) if tasks else []
+        finally:
+            self._active.difference_update(tasks)
         return {"claimed": len(jobs), "done": sum(results), "failed": len(jobs) - sum(results)}
 
     async def _process(self, job: dict) -> bool:

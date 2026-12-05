@@ -265,6 +265,36 @@ class MediaWorkerTests(RepositoryCase):
         self.assertNotEqual((await cur.fetchone())[0], "done")
         self.assertEqual(len(await self.repo.due_media_jobs()), 1)
 
+    async def test_run_once_cleans_active_on_cancellation(self):
+        """_active must be cleaned even if gather is cancelled."""
+        await self.repo.insert_batch([entry("i")])
+        bot = FakeBot()
+        bot.hang = True
+        media = await self.make_service(bot)
+        task = asyncio.create_task(media.run_once())
+        await asyncio.wait_for(bot.started.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        # _active must be empty after cancellation.
+        self.assertEqual(len(media._active), 0)
+
+    async def test_run_once_cleans_active_on_error(self):
+        """_active must be cleaned even if gather raises."""
+        await self.repo.insert_batch([entry("i")])
+        media = await self.make_service()
+        # Force _process to raise unexpectedly by patching repository.
+        original = self.repo.mark_media_downloading
+        async def boom(job_id):
+            raise RuntimeError("unexpected")
+        self.repo.mark_media_downloading = boom
+        try:
+            with self.assertRaises(RuntimeError):
+                await media.run_once()
+            self.assertEqual(len(media._active), 0)
+        finally:
+            self.repo.mark_media_downloading = original
+
 
 class QueueDouble:
     def __init__(self):
@@ -380,11 +410,15 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bootstrap_paths_and_pad_untouched(self):
         bot_core = self.import_bot_core()
+        from deploy.gewe.archive_queue import ArchiveQueue
         with tempfile.TemporaryDirectory() as td:
+            receiver_db = str(Path(td) / "receiver_inbox.sqlite3")
+            queue = ArchiveQueue(db_path=receiver_db)
+            queue.initialize()
             config = {"Protocol": {"version": "gewe"}, "GroupArchive": {
                 "enabled": True, "db-path": "db/messages.db", "media-dir": "objects",
             }}
-            runtime = await bot_core.start_group_archive(config, object(), Path(td))
+            runtime = await bot_core.start_group_archive(config, object(), Path(td), queue=queue)
             self.assertTrue((Path(td) / "db").is_dir())
             self.assertTrue((Path(td) / "objects").is_dir())
             self.assertEqual(len(runtime.tasks), 2)
@@ -392,6 +426,138 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await bot_core.start_group_archive(
                 {"Protocol": {"version": "849"}, "GroupArchive": {"enabled": True}}, object(), Path(td)
             ))
+
+    async def test_start_group_archive_does_not_mutate_receiver_inbox(self):
+        """Regression: start_group_archive must NOT redirect inbox.DB /
+        inbox.archive_queue.db_path away from the receiver's inbox path.
+
+        The standalone GeWe receiver writes /var/lib/gewe/inbox.sqlite3.
+        Mutating inbox.DB to the archive repository path breaks
+        GeWeClient.consume (it would read callbacks from the wrong DB).
+        """
+        bot_core = self.import_bot_core()
+        from deploy.gewe import inbox as receiver_inbox
+        from deploy.gewe.archive_queue import ArchiveQueue
+
+        # Snapshot receiver state before startup.
+        original_db = receiver_inbox.DB
+        original_queue_db = receiver_inbox.archive_queue.db_path
+
+        with tempfile.TemporaryDirectory() as td:
+            receiver_db = str(Path(td) / "receiver_inbox.sqlite3")
+            # Simulate the receiver having its own inbox DB path.
+            receiver_inbox.DB = receiver_db
+            receiver_inbox.archive_queue.db_path = receiver_db
+            queue = ArchiveQueue(db_path=receiver_db)
+            queue.initialize()
+            try:
+                config = {"Protocol": {"version": "gewe"}, "GroupArchive": {
+                    "enabled": True,
+                    "db-path": "data/group_archive/messages.db",
+                    "media-dir": "data/group_archive/media",
+                }}
+                runtime = await bot_core.start_group_archive(config, object(), Path(td), queue=queue)
+                try:
+                    # Receiver inbox state must be untouched.
+                    self.assertEqual(receiver_inbox.DB, receiver_db,
+                                     "start_group_archive must not mutate inbox.DB")
+                    self.assertEqual(receiver_inbox.archive_queue.db_path, receiver_db,
+                                     "start_group_archive must not mutate archive_queue.db_path")
+                    # Writer must consume from the receiver queue DB.
+                    self.assertEqual(runtime.writer.queue.db_path, receiver_db,
+                                     "writer must consume from receiver inbox queue")
+                    # Repository must use the configured archive DB path.
+                    expected_archive = str(Path(td) / "data/group_archive/messages.db")
+                    self.assertEqual(str(runtime.repository.db_path), expected_archive,
+                                     "repository must use configured archive DB path")
+                finally:
+                    await runtime.close()
+            finally:
+                receiver_inbox.DB = original_db
+                receiver_inbox.archive_queue.db_path = original_queue_db
+
+    async def test_start_group_archive_repeated_calls_do_not_leak(self):
+        """Repeated startup must not leak duplicate tasks or DB connections."""
+        bot_core = self.import_bot_core()
+        from deploy.gewe.archive_queue import ArchiveQueue
+
+        with tempfile.TemporaryDirectory() as td:
+            receiver_db = str(Path(td) / "receiver_inbox.sqlite3")
+            queue = ArchiveQueue(db_path=receiver_db)
+            queue.initialize()
+            config = {"Protocol": {"version": "gewe"}, "GroupArchive": {
+                "enabled": True,
+                "db-path": "data/group_archive/messages.db",
+                "media-dir": "data/group_archive/media",
+            }}
+            runtime1 = await bot_core.start_group_archive(config, object(), Path(td), queue=queue)
+            runtime2 = await bot_core.start_group_archive(config, object(), Path(td), queue=queue)
+            # Each runtime has its own tasks; closing one must not affect the other.
+            self.assertIsNot(runtime1, runtime2)
+            self.assertEqual(len(runtime1.tasks), 2)
+            self.assertEqual(len(runtime2.tasks), 2)
+            await runtime1.close()
+            await runtime2.close()
+            # After close, tasks should be done/cancelled.
+            for t in runtime1.tasks:
+                self.assertTrue(t.done() or t.cancelled())
+            for t in runtime2.tasks:
+                self.assertTrue(t.done() or t.cancelled())
+
+    async def test_runtime_close_survives_writer_and_media_exceptions(self):
+        """writer/media close exceptions must not skip repository.close."""
+        bot_core = self.import_bot_core()
+        from deploy.gewe.archive_queue import ArchiveQueue
+
+        with tempfile.TemporaryDirectory() as td:
+            receiver_db = str(Path(td) / "receiver_inbox.sqlite3")
+            queue = ArchiveQueue(db_path=receiver_db)
+            queue.initialize()
+            config = {"Protocol": {"version": "gewe"}, "GroupArchive": {
+                "enabled": True,
+                "db-path": "data/group_archive/messages.db",
+                "media-dir": "data/group_archive/media",
+            }}
+            runtime = await bot_core.start_group_archive(config, object(), Path(td), queue=queue)
+            # Force writer.close and media.close to raise.
+            async def bad_writer_close(timeout=10.0):
+                raise RuntimeError("writer close failed")
+            async def bad_media_close(timeout=10.0):
+                raise RuntimeError("media close failed")
+            runtime.writer.close = bad_writer_close
+            runtime.media.close = bad_media_close
+            # repository.close must still be called.
+            closed = []
+            original_repo_close = runtime.repository.close
+            async def tracking_repo_close():
+                closed.append(True)
+                await original_repo_close()
+            runtime.repository.close = tracking_repo_close
+            # close() should not raise.
+            await runtime.close()
+            self.assertTrue(closed, "repository.close must be called even if writer/media close fail")
+            # Tasks must be cancelled.
+            for t in runtime.tasks:
+                self.assertTrue(t.done() or t.cancelled())
+
+    async def test_runtime_close_is_idempotent(self):
+        """Repeated close() calls must be safe."""
+        bot_core = self.import_bot_core()
+        from deploy.gewe.archive_queue import ArchiveQueue
+
+        with tempfile.TemporaryDirectory() as td:
+            receiver_db = str(Path(td) / "receiver_inbox.sqlite3")
+            queue = ArchiveQueue(db_path=receiver_db)
+            queue.initialize()
+            config = {"Protocol": {"version": "gewe"}, "GroupArchive": {
+                "enabled": True,
+                "db-path": "data/group_archive/messages.db",
+                "media-dir": "data/group_archive/media",
+            }}
+            runtime = await bot_core.start_group_archive(config, object(), Path(td), queue=queue)
+            await runtime.close()
+            # Second close must not raise.
+            await runtime.close()
 
 
 if __name__ == "__main__":

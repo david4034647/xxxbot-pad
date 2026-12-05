@@ -442,6 +442,29 @@ class ServiceRunOnceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("mapping", result)
         self.assertEqual(len(result["mapping"]), 2)
 
+    async def test_run_once_include_media_jobs_false_skips_query(self):
+        """include_media_jobs=False should skip the committed_media_jobs query."""
+        self._enqueue("k1", fx.GROUP_WXID)
+        svc = svc_mod.GroupArchiveService(
+            queue=self.queue, repository=self.repo, batch_size=10,
+        )
+        called = []
+        original = self.repo.committed_media_jobs
+        async def tracking(*args, **kwargs):
+            called.append(True)
+            return await original(*args, **kwargs)
+        self.repo.committed_media_jobs = tracking
+        result = await svc.run_once(include_media_jobs=False)
+        self.assertEqual(result["claimed"], 1)
+        self.assertEqual(result["inserted"], 1)
+        self.assertNotIn("media_jobs", result)
+        self.assertFalse(called, "committed_media_jobs should not be called")
+        # Default (True) should include media_jobs.
+        self._enqueue("k2", fx.GROUP_WXID)
+        result2 = await svc.run_once()
+        self.assertIn("media_jobs", result2)
+        self.assertTrue(called)
+
     async def test_run_once_empty_returns_zero(self):
         svc = svc_mod.GroupArchiveService(
             queue=self.queue, repository=self.repo,
@@ -1334,6 +1357,78 @@ class LockedOtherOwnerBusySpinTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(task, timeout=3)
         # Must not spin: with 50ms flush and 300ms runtime, expect ~6 calls.
         self.assertLess(call_count["n"], 50)
+
+    async def test_imminent_due_row_wakes_early(self):
+        """When next_due is imminent, run() should wake before flush_interval."""
+        now = time.time()
+        # Enqueue a row that becomes due in 0.1s (well before flush_interval).
+        self.queue.enqueue("soon", fx.GROUP_WXID, {}, {}, now=now + 0.1)
+
+        svc = svc_mod.GroupArchiveService(
+            queue=self.queue, repository=self.repo,
+            flush_interval_ms=5000,  # 5s flush interval
+        )
+        call_count = {"n": 0}
+        original_claim = self.queue.claim_batch
+
+        def counting_claim(*args, **kwargs):
+            call_count["n"] += 1
+            return original_claim(*args, **kwargs)
+
+        self.queue.claim_batch = counting_claim
+
+        task = asyncio.create_task(svc.run())
+        # Wait 0.5s: the row becomes due at 0.1s, so we should claim it well
+        # before the 5s flush interval expires.
+        await asyncio.sleep(0.5)
+        await svc.close(timeout=2)
+        await asyncio.wait_for(task, timeout=3)
+        # Should have claimed the row at least twice (initial + early wake).
+        self.assertGreaterEqual(call_count["n"], 2)
+
+
+class IdleWaitTimingTests(unittest.IsolatedAsyncioTestCase):
+    """Timing tests for the idle wait expression."""
+
+    async def test_idle_wait_uses_early_wake_for_imminent_due(self):
+        """max(0.05, min(wait, delta)) should wake early for imminent due rows."""
+        with tempfile.TemporaryDirectory() as td:
+            queue_db = str(Path(td) / "queue.sqlite3")
+            archive_db = str(Path(td) / "archive.sqlite3")
+            queue = _make_queue(queue_db)
+            repo = repo_mod.ArchiveRepository(archive_db)
+            await repo.initialize()
+            try:
+                now = time.time()
+                # Row due in 0.1s.
+                queue.enqueue("soon", fx.GROUP_WXID, {}, {}, now=now + 0.1)
+                svc = svc_mod.GroupArchiveService(
+                    queue=queue, repository=repo,
+                    flush_interval_ms=5000,
+                )
+                claim_times = []
+                original_claim = queue.claim_batch
+
+                def tracking_claim(*args, **kwargs):
+                    claim_times.append(time.time())
+                    return original_claim(*args, **kwargs)
+
+                queue.claim_batch = tracking_claim
+                start = time.time()
+                task = asyncio.create_task(svc.run())
+                await asyncio.sleep(0.6)
+                await svc.close(timeout=2)
+                await asyncio.wait_for(task, timeout=3)
+                # With early wake, we should have claimed the row well before
+                # the 5s flush interval.  Expect at least 2 claims within 0.6s.
+                self.assertGreaterEqual(len(claim_times), 2,
+                    f"expected >=2 claims with early wake, got {len(claim_times)}")
+                # The second claim should happen well before 5s.
+                if len(claim_times) >= 2:
+                    self.assertLess(claim_times[1] - start, 2.0,
+                        "second claim should happen early, not after flush interval")
+            finally:
+                await repo.close()
 
 
 # ---------------------------------------------------------------------------

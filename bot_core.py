@@ -510,17 +510,35 @@ class GroupArchiveRuntime:
         self.tasks = tasks
 
     async def close(self, timeout=10.0):
-        await asyncio.gather(self.writer.close(timeout), self.media.close(timeout))
-        done, pending = await asyncio.wait(self.tasks, timeout=timeout)
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        await self.repository.close()
+        # writer/media close exceptions must not skip repository.close or
+        # task cancellation.  Use return_exceptions=True and finally.
+        try:
+            await asyncio.gather(
+                self.writer.close(timeout), self.media.close(timeout),
+                return_exceptions=True,
+            )
+            done, pending = await asyncio.wait(self.tasks, timeout=timeout)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            await self.repository.close()
 
 
-async def start_group_archive(config, bot, root=None):
-    """Start GeWe archive tasks independently of plugins and LinkAI."""
+async def start_group_archive(config, bot, root=None, queue=None):
+    """Start GeWe archive tasks independently of plugins and LinkAI.
+
+    The writer consumes from the existing receiver inbox queue (the same
+    SQLite DB the standalone GeWe receiver writes to).  The repository is
+    a separate archive DB configured via ``GroupArchive.db-path``.  This
+    function must NOT mutate ``deploy.gewe.inbox.DB`` or the receiver's
+    ``archive_queue.db_path`` — doing so would redirect ``GeWeClient.consume``
+    away from real callbacks and break the bot.
+
+    ``queue`` is an optional injection point for tests; production callers
+    should leave it as ``None`` to use the receiver's ``archive_queue``.
+    """
     section = config.get("GroupArchive", {})
     if config.get("Protocol", {}).get("version") != "gewe" or not section.get("enabled", False):
         return None
@@ -537,14 +555,17 @@ async def start_group_archive(config, bot, root=None):
     if not media_dir.is_absolute():
         media_dir = root / media_dir
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    inbox.DB = str(db_path)
-    inbox.archive_queue.db_path = str(db_path)
-    inbox.initialize()
+    # The writer consumes from the receiver's existing archive_queue, which
+    # lives in the receiver inbox DB (e.g. /var/lib/gewe/inbox.sqlite3).
+    # The repository is a separate archive DB at the configured path.
+    # Do NOT call inbox.initialize() here: the receiver owns its own schema.
+    if queue is None:
+        queue = inbox.archive_queue
     repository = ArchiveRepository(db_path)
     await repository.initialize()
     storage = MediaStorage(media_dir, section.get("max-media-bytes", 104857600))
     writer = GroupArchiveService(
-        queue=inbox.archive_queue, repository=repository,
+        queue=queue, repository=repository,
         batch_size=section.get("batch-size", 200),
         flush_interval_ms=section.get("flush-interval-ms", 1000),
     )
