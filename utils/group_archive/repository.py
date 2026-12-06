@@ -184,6 +184,7 @@ def _normalize_entry(entry: dict) -> dict:
         "app_msg_type": app_msg_type,
         "content_text": content_text,
         "raw_content": raw_content,
+        "body": body,
         "raw_payload": raw_payload,
         "normalized_payload": normalized_payload,
         "create_time": create_time,
@@ -356,7 +357,9 @@ class ArchiveRepository:
                     if kind == "file":
                         filename = "file"
                         try:
-                            appmsg = ET.fromstring(r["raw_content"]).find("appmsg")
+                            # Parse the already-stripped body, not raw_content
+                            # which still carries the group "wxid:\n" prefix.
+                            appmsg = ET.fromstring(r["body"]).find("appmsg")
                             title_el = appmsg.find("title") if appmsg is not None else None
                             filename = (title_el.text or "").strip() or "file" if title_el is not None else "file"
                             attach = appmsg.find("appattach") if appmsg is not None else None

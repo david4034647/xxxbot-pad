@@ -23,6 +23,24 @@ from plugins.LinkAI.client import ChatResult
 
 
 # ---------------------------------------------------------------------------
+# Message field access helper
+# ---------------------------------------------------------------------------
+
+
+def _field(message: Any, name: str, default: Any = None) -> Any:
+    """Read a field from a message that may be a dict or an object.
+
+    XYBot ``EventManager.emit`` passes ``copy.deepcopy(message)`` where
+    ``message`` is a plain ``dict``.  Legacy test doubles use attribute
+    access.  This helper supports both shapes so the dispatcher works
+    regardless of the caller.
+    """
+    if isinstance(message, dict):
+        return message.get(name, default)
+    return getattr(message, name, default)
+
+
+# ---------------------------------------------------------------------------
 # Data model
 # ---------------------------------------------------------------------------
 
@@ -573,10 +591,10 @@ class MediaDispatcher:
 
     async def dispatch(self, message: Any, prepared: PreparedReply) -> None:
         """Send ``prepared`` to the chat identified by ``message``."""
-        from_wxid = getattr(message, "FromWxid", "") or ""
-        sender_wxid = getattr(message, "SenderWxid", "") or ""
-        is_group = bool(getattr(message, "IsGroup", False))
-        msg_type = getattr(message, "MsgType", None)
+        from_wxid = _field(message, "FromWxid", "") or ""
+        sender_wxid = _field(message, "SenderWxid", "") or ""
+        is_group = bool(_field(message, "IsGroup", False))
+        msg_type = _field(message, "MsgType", None)
 
         text = prepared.text or ""
         attachments = list(prepared.attachments or [])

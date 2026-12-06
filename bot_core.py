@@ -561,6 +561,13 @@ async def start_group_archive(config, bot, root=None, queue=None):
     # Do NOT call inbox.initialize() here: the receiver owns its own schema.
     if queue is None:
         queue = inbox.archive_queue
+    # Ensure the archive_queue schema exists before writer tasks start.
+    # The bot may start before the standalone receiver has called
+    # inbox.initialize(); without this the writer's first claim_batch
+    # dies on "no such table: archive_queue".  initialize() is idempotent
+    # (CREATE TABLE IF NOT EXISTS) and only touches the archive_queue
+    # table, never the receiver's inbox/failures tables.
+    await asyncio.to_thread(queue.initialize)
     repository = ArchiveRepository(db_path)
     await repository.initialize()
     storage = MediaStorage(media_dir, section.get("max-media-bytes", 104857600))

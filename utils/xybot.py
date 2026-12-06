@@ -520,21 +520,25 @@ class XYBot:
 
     async def process_text_message(self, message: Dict[str, Any]):
         """处理文本消息"""
-        message["Content"] = message.get("Content", {}).get("string", "").replace("\n", " ").strip()
+        raw_content = message.get("Content", {}).get("string", "")
 
         if message["FromWxid"].endswith("@chatroom"):  # 群聊消息
             message["IsGroup"] = True
-            split_content = message["Content"].split(":\n", 1)
+            # Split the sender delimiter BEFORE flattening remaining newlines.
+            # Replacing "\n" first would destroy the ":\n" separator and
+            # cause SenderWxid to fall back to the bot itself.
+            split_content = raw_content.split(":\n", 1)
             if len(split_content) > 1:
-                message["Content"] = split_content[1]
+                message["Content"] = split_content[1].replace("\n", " ").strip()
                 message["SenderWxid"] = split_content[0]
 
                 # 不更新群聊中发送者的联系人信息
                 # 根据需求，只更新群聊本身信息，不更新群聊中发送者信息
             else:
-                message["Content"] = split_content[0]
+                message["Content"] = split_content[0].replace("\n", " ").strip()
                 message["SenderWxid"] = self.wxid
         else:
+            message["Content"] = raw_content.replace("\n", " ").strip()
             message["SenderWxid"] = message["FromWxid"]
             if message["FromWxid"] == self.wxid:
                 message["FromWxid"] = message["ToWxid"]

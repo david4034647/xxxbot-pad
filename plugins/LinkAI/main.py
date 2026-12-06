@@ -84,6 +84,19 @@ _MAX_FILE_BYTES = 50 * 1024 * 1024
 # ---------------------------------------------------------------------------
 
 
+def _field(message: Any, name: str, default: Any = None) -> Any:
+    """Read a field from a message that may be a dict or an object.
+
+    XYBot ``EventManager.emit`` passes ``copy.deepcopy(message)`` where
+    ``message`` is a plain ``dict``.  Legacy test doubles use attribute
+    access.  This helper supports both shapes so handlers work regardless
+    of the caller.
+    """
+    if isinstance(message, dict):
+        return message.get(name, default)
+    return getattr(message, name, default)
+
+
 def _safe_exc_message(exc: Exception, api_key: str = "") -> str:
     """Return a sanitized exception message safe for logging.
 
@@ -319,7 +332,7 @@ class LinkAI(PluginBase):
         # Voice messages (MsgType=34) need a media store for voice-out.
         # Lazily build it on first voice dispatch so plain text never
         # triggers media store construction.
-        msg_type = getattr(message, "MsgType", None) if message is not None else None
+        msg_type = _field(message, "MsgType", None) if message is not None else None
         if msg_type == 34:
             self._ensure_media_store()
         if self._dispatcher is None or self._dispatcher._bot is not bot:
@@ -397,9 +410,9 @@ class LinkAI(PluginBase):
 
     @staticmethod
     def _key_for(message: Any) -> str:
-        sender = getattr(message, "SenderWxid", "") or ""
-        from_wxid = getattr(message, "FromWxid", "") or ""
-        is_group = bool(getattr(message, "IsGroup", False))
+        sender = _field(message, "SenderWxid", "") or ""
+        from_wxid = _field(message, "FromWxid", "") or ""
+        is_group = bool(_field(message, "IsGroup", False))
         if is_group:
             return f"group:{from_wxid}:{sender}"
         return f"private:{sender}"
@@ -470,9 +483,9 @@ class LinkAI(PluginBase):
         """Send a plain text reply, @-ing the sender in groups."""
         if not text:
             return
-        from_wxid = getattr(message, "FromWxid", "") or ""
-        sender = getattr(message, "SenderWxid", "") or ""
-        is_group = bool(getattr(message, "IsGroup", False))
+        from_wxid = _field(message, "FromWxid", "") or ""
+        sender = _field(message, "SenderWxid", "") or ""
+        is_group = bool(_field(message, "IsGroup", False))
         try:
             if is_group:
                 await bot.send_at_message(from_wxid, text, [sender])
@@ -505,8 +518,8 @@ class LinkAI(PluginBase):
         if not self.enable:
             return True
 
-        is_group = bool(getattr(message, "IsGroup", False))
-        raw = getattr(message, "Content", "") or ""
+        is_group = bool(_field(message, "IsGroup", False))
+        raw = _field(message, "Content", "") or ""
         if not isinstance(raw, str):
             return True
         text = raw.strip()
@@ -530,9 +543,9 @@ class LinkAI(PluginBase):
         if not self.enable:
             return True
         # Only handle group @ messages.
-        if not bool(getattr(message, "IsGroup", False)):
+        if not bool(_field(message, "IsGroup", False)):
             return True
-        raw = getattr(message, "Content", "") or ""
+        raw = _field(message, "Content", "") or ""
         if not isinstance(raw, str):
             return True
         text = raw.strip()
@@ -578,7 +591,7 @@ class LinkAI(PluginBase):
             return await self._handle_empty_query(bot, message, key)
 
         # ----- URL summary (private text that is exactly a URL) -----
-        is_group = bool(getattr(message, "IsGroup", False))
+        is_group = bool(_field(message, "IsGroup", False))
         if not is_group and _is_http_url(query):
             return await self._do_summarize_url(bot, message, key, query)
 
@@ -975,7 +988,7 @@ class LinkAI(PluginBase):
     async def handle_image_message(self, bot: Any, message: Any) -> bool:
         if not self.enable:
             return True
-        content = getattr(message, "Content", None)
+        content = _field(message, "Content", None)
         image_bytes = _decode_image_payload(content)
         if image_bytes is None:
             await self._send_text(bot, message, "无法解析图片内容。")
@@ -985,7 +998,7 @@ class LinkAI(PluginBase):
             return False
 
         key = self._key_for(message)
-        is_group = bool(getattr(message, "IsGroup", False))
+        is_group = bool(_field(message, "IsGroup", False))
 
         # ALL pending-media writes happen inside the per-key lock to avoid
         # races with follow-up consumption.  For private immediate processing
@@ -1012,7 +1025,7 @@ class LinkAI(PluginBase):
     async def handle_voice_message(self, bot: Any, message: Any) -> bool:
         if not self.enable:
             return True
-        content = getattr(message, "Content", None)
+        content = _field(message, "Content", None)
         if content is None:
             await self._send_text(bot, message, "无法获取语音内容。")
             return False
@@ -1033,7 +1046,7 @@ class LinkAI(PluginBase):
             return False
 
         key = self._key_for(message)
-        is_group = bool(getattr(message, "IsGroup", False))
+        is_group = bool(_field(message, "IsGroup", False))
 
         # ALL pending-media writes happen inside the per-key lock.
         lock = self._store.lock(key)
@@ -1054,8 +1067,8 @@ class LinkAI(PluginBase):
     async def handle_file_message(self, bot: Any, message: Any) -> bool:
         if not self.enable:
             return True
-        content = getattr(message, "File", None)
-        filename = getattr(message, "Filename", "") or "file"
+        content = _field(message, "File", None)
+        filename = _field(message, "Filename", "") or "file"
         if not content:
             await self._send_text(bot, message, "文件内容为空。")
             return False
@@ -1071,7 +1084,7 @@ class LinkAI(PluginBase):
         content = bytes(content)
 
         key = self._key_for(message)
-        is_group = bool(getattr(message, "IsGroup", False))
+        is_group = bool(_field(message, "IsGroup", False))
         payload = {"content": content, "filename": filename}
 
         # ALL pending-media writes happen inside the per-key lock.
@@ -1091,7 +1104,7 @@ class LinkAI(PluginBase):
     async def handle_article_message(self, bot: Any, message: Any) -> bool:
         if not self.enable:
             return True
-        raw = getattr(message, "Content", "") or ""
+        raw = _field(message, "Content", "") or ""
         if not isinstance(raw, str):
             return True
         url = self._parse_article_url(raw)
@@ -1102,7 +1115,7 @@ class LinkAI(PluginBase):
             return False
 
         key = self._key_for(message)
-        is_group = bool(getattr(message, "IsGroup", False))
+        is_group = bool(_field(message, "IsGroup", False))
 
         # ALL pending-media writes happen inside the per-key lock.
         lock = self._store.lock(key)
@@ -1144,6 +1157,8 @@ class _VoiceMessageProxy:
     Used when a pending voice is triggered by a later text command: the
     original text message has ``MsgType=1`` but we still want the dispatcher
     to route the reply through the voice pipeline.
+
+    Supports both dict and attribute-style inner messages.
     """
 
     def __init__(self, inner: Any) -> None:
@@ -1152,7 +1167,13 @@ class _VoiceMessageProxy:
     def __getattr__(self, name: str) -> Any:
         if name == "MsgType":
             return 34
-        return getattr(self._inner, name)
+        return _field(self._inner, name)
+
+    def get(self, name: str, default: Any = None) -> Any:
+        """Dict-style access so ``_field(proxy, ...)`` also works."""
+        if name == "MsgType":
+            return 34
+        return _field(self._inner, name, default)
 
 
 __all__ = ["LinkAI"]

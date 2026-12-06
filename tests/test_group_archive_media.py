@@ -88,6 +88,33 @@ class RepositoryCase(unittest.IsolatedAsyncioTestCase):
         job = (await self.repo.due_media_jobs())[0]
         self.assertEqual(job["filename"], "report.pdf")
 
+    async def test_group_file_placeholder_strips_sender_prefix(self):
+        """Group file XML arrives with a 'wxid:\\n' sender prefix.
+
+        The placeholder filename must be parsed from the already-stripped
+        body, not the raw_content that still carries the prefix.  Otherwise
+        XML parsing fails and the filename falls back to the generic 'file'.
+        """
+        item = file_entry("group-file")
+        original = item["normalized"]["Content"]["string"]
+        item["normalized"]["Content"]["string"] = "wxid_sender:\n" + original
+        await self.repo.insert_batch([item])
+        job = (await self.repo.due_media_jobs())[0]
+        self.assertEqual(job["filename"], "report.pdf")
+        self.assertEqual(job["extension"], "pdf")
+        # Sender prefix must also be extracted into sender_wxid.
+        row = await self.repo.get_by_event_key("group-file")
+        self.assertEqual(row["sender_wxid"], "wxid_sender")
+
+    async def test_group_file_malformed_xml_still_archived(self):
+        """Malformed XML with a sender prefix must not drop the row."""
+        item = entry("group-bad", 49, "wxid_sender:\n<msg><appmsg><type>6</type><title>x.pdf</title>")
+        await self.repo.insert_batch([item])
+        row = await self.repo.get_by_event_key("group-bad")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["sender_wxid"], "wxid_sender")
+        self.assertIsNotNone(row["parse_error"])
+
     async def test_duplicate_message_does_not_duplicate_placeholder(self):
         await self.repo.insert_batch([entry("same")])
         await self.repo.insert_batch([entry("same")])
@@ -503,6 +530,84 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(t.done() or t.cancelled())
             for t in runtime2.tasks:
                 self.assertTrue(t.done() or t.cancelled())
+
+    async def test_start_group_archive_initializes_fresh_receiver_queue(self):
+        """start_group_archive must initialize the archive_queue schema.
+
+        Production race: the bot can start before the standalone GeWe
+        receiver has called ``inbox.initialize()``.  Without schema init
+        the writer's first ``claim_batch`` dies on ``no such table:
+        archive_queue`` and the run loop terminates silently.
+        """
+        bot_core = self.import_bot_core()
+        from deploy.gewe.archive_queue import ArchiveQueue
+
+        with tempfile.TemporaryDirectory() as td:
+            receiver_db = str(Path(td) / "fresh_receiver.sqlite3")
+            # Fresh queue: NO initialize() call, simulating receiver not yet started.
+            queue = ArchiveQueue(db_path=receiver_db)
+            config = {"Protocol": {"version": "gewe"}, "GroupArchive": {
+                "enabled": True,
+                "db-path": "data/group_archive/messages.db",
+                "media-dir": "data/group_archive/media",
+            }}
+            runtime = await bot_core.start_group_archive(config, object(), Path(td), queue=queue)
+            try:
+                # The archive_queue table must exist after startup.
+                import sqlite3
+                conn = sqlite3.connect(receiver_db)
+                try:
+                    row = conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='archive_queue'"
+                    ).fetchone()
+                    self.assertIsNotNone(row, "archive_queue table must be created by start_group_archive")
+                finally:
+                    conn.close()
+                # Writer must be able to claim without raising.
+                result = await runtime.writer.run_once(include_media_jobs=False)
+                self.assertIn("claimed", result)
+            finally:
+                await runtime.close()
+
+    async def test_writer_run_survives_transient_operational_error(self):
+        """Writer run loop must log and retry transient OperationalError.
+
+        If the receiver DB is briefly unavailable (e.g. locked during
+        receiver startup), the writer must not silently terminate.
+        """
+        import sqlite3 as _sqlite3
+        from utils.group_archive.service import GroupArchiveService
+
+        class FlakyQueue:
+            def __init__(self):
+                self.calls = 0
+                self._closed = False
+
+            def claim_batch(self, limit, owner=None, lease_seconds=300.0):
+                self.calls += 1
+                if self.calls <= 2:
+                    raise _sqlite3.OperationalError("no such table: archive_queue")
+                return []
+
+            def next_due(self):
+                return None
+
+        repo = AsyncMock()
+        repo.insert_batch = AsyncMock(return_value={})
+        queue = FlakyQueue()
+        writer = GroupArchiveService(queue=queue, repository=repo, flush_interval_ms=10)
+        task = asyncio.create_task(writer.run())
+        # Let it spin through the transient failures.  Poll until the queue
+        # has been called at least 3 times (2 failures + 1 success) or timeout.
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            if queue.calls >= 3:
+                break
+        # Must still be running (not silently terminated).
+        self.assertFalse(task.done(), "writer.run must survive transient OperationalError")
+        self.assertGreaterEqual(queue.calls, 3)
+        await writer.close(timeout=1.0)
+        await task
 
     async def test_runtime_close_survives_writer_and_media_exceptions(self):
         """writer/media close exceptions must not skip repository.close."""

@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import sqlite3
 import time
 import uuid
 from typing import Any, Optional
@@ -156,7 +157,21 @@ class GroupArchiveService:
                 # Production writer loop does not consume media jobs inline;
                 # the ArchiveMediaService polls them independently.  Skip
                 # the committed_media_jobs query to avoid unnecessary DB work.
-                result = await self.run_once(include_media_jobs=False)
+                try:
+                    result = await self.run_once(include_media_jobs=False)
+                except sqlite3.OperationalError as exc:
+                    # Transient DB errors (e.g. receiver DB briefly locked
+                    # or schema not yet visible) must not silently kill the
+                    # writer.  Log and back off, then retry on next tick.
+                    log.warning("archive writer transient OperationalError: %s", exc)
+                    try:
+                        await asyncio.wait_for(
+                            self._closed.wait(),
+                            timeout=max(0.05, self.flush_interval_ms / 1000.0),
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
                 if result["claimed"] > 0 and result["inserted"] > 0:
                     # Drain backlog immediately.
                     continue
@@ -165,7 +180,11 @@ class GroupArchiveService:
                 # When rows are locked by another owner (next_due in the past
                 # but we claimed 0), keep the full flush wait to avoid spin.
                 wait = self.flush_interval_ms / 1000.0
-                next_due = await asyncio.to_thread(self.queue.next_due)
+                try:
+                    next_due = await asyncio.to_thread(self.queue.next_due)
+                except sqlite3.OperationalError as exc:
+                    log.warning("archive writer next_due OperationalError: %s", exc)
+                    next_due = None
                 if next_due is not None:
                     delta = next_due - time.time()
                     if delta > 0:
