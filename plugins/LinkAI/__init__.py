@@ -1,0 +1,1 @@
+"""LinkAI plugin package."""

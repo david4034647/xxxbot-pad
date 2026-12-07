@@ -8,6 +8,8 @@ Usage: python register_callback.py <receiver_base_url> [probe_base_url]
   receiver_base_url : URL as seen FROM the GeWe server, e.g.
                       http://172.19.0.1:9919 (reverse tunnel) for self-hosted,
                       or https://bot.example.com for SaaS.
+                      This should match /run/gewe/public_base_url so that
+                      media URLs served by the receiver are reachable.
   probe_base_url    : optional URL as seen from HERE to verify reachability,
                       e.g. http://127.0.0.1:9919 when the receiver is local
                       and receiver_base_url only resolves on the GeWe side.
