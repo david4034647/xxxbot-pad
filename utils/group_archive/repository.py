@@ -30,6 +30,27 @@ _SCHEMA_VERSION = 2
 _SENDER_PREFIX_RE = re.compile(r"^([A-Za-z0-9_\-@.]+):\n", re.DOTALL)
 
 
+
+from pathlib import Path as _Path
+_CONTACTS_DB = _Path(__file__).resolve().parents[2] / 'database' / 'contacts.db'
+_nickname_cache = {}
+
+def _lookup_nickname(wxid):
+    """Resolve a wxid to its nickname via the contacts database (cached)."""
+    if wxid in _nickname_cache:
+        return _nickname_cache[wxid]
+    nickname = None
+    try:
+        import sqlite3 as _sq
+        with _sq.connect(_CONTACTS_DB) as _c:
+            _row = _c.execute('SELECT nickname FROM contacts WHERE wxid = ?', (wxid,)).fetchone()
+            if _row and _row[0]:
+                nickname = _row[0]
+    except Exception:
+        pass
+    _nickname_cache[wxid] = nickname
+    return nickname
+
 def _extract_string(value: Any) -> str:
     """Extract a string from GeWe's ``{"string": ...}`` or plain str shapes."""
     if isinstance(value, dict):
@@ -179,6 +200,7 @@ def _normalize_entry(entry: dict) -> dict:
         "new_msg_id": new_msg_id_str,
         "group_wxid": group_wxid,
         "sender_wxid": sender_wxid or None,
+        "sender_nickname": _lookup_nickname(sender_wxid) if sender_wxid else None,
         "to_wxid": to_wxid or None,
         "msg_type": msg_type,
         "app_msg_type": app_msg_type,
@@ -241,6 +263,7 @@ class ArchiveRepository:
                     new_msg_id TEXT,
                     group_wxid TEXT NOT NULL,
                     sender_wxid TEXT,
+                    sender_nickname TEXT,
                     to_wxid TEXT,
                     msg_type INTEGER,
                     app_msg_type INTEGER,
@@ -322,15 +345,15 @@ class ArchiveRepository:
                 cur = await db.execute(
                     """
                     INSERT OR IGNORE INTO archived_messages
-                        (event_key, msg_id, new_msg_id, group_wxid, sender_wxid,
+                        (event_key, msg_id, new_msg_id, group_wxid, sender_wxid, sender_nickname,
                          to_wxid, msg_type, app_msg_type, content_text, raw_content,
                          raw_payload, normalized_payload, create_time,
                          message_time_utc, ingested_at_utc, parse_error)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         r["event_key"], r["msg_id"], r["new_msg_id"],
-                        r["group_wxid"], r["sender_wxid"], r["to_wxid"],
+                        r["group_wxid"], r["sender_wxid"], r["sender_nickname"], r["to_wxid"],
                         r["msg_type"], r["app_msg_type"], r["content_text"],
                         r["raw_content"], r["raw_payload"], r["normalized_payload"],
                         r["create_time"], r["message_time_utc"],

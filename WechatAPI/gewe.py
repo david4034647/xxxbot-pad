@@ -197,8 +197,13 @@ class GeWeClient:
         """Return the raw XML string from a normalized message."""
         content = message.get("Content", {})
         if isinstance(content, dict):
-            return content.get("string", "")
-        return str(content) if content else ""
+            xml = content.get("string", "")
+        else:
+            xml = str(content) if content else ""
+        idx = xml.find("<")
+        if idx > 0:
+            xml = xml[idx:]
+        return xml
 
     @staticmethod
     def _require_dict(data, *, context="API response"):
@@ -254,7 +259,7 @@ class GeWeClient:
         xml = self._extract_xml(message)
         if not xml:
             raise ValueError("Voice message has no XML content")
-        msg_id = message.get("MsgId", "")
+        msg_id = message.get("NewMsgId") or message.get("MsgId", "")
         data = await self.request("/message/downloadVoice", xml=xml, msgId=str(msg_id))
         self._require_dict(data, context="Voice download response")
         if not data.get("fileUrl"):
@@ -278,6 +283,7 @@ class GeWeClient:
             title = appmsg.find("title").text or "file"
             appattach = appmsg.find("appattach")
             attach_id = appattach.find("attachid").text or ""
+            attach_id = attach_id[len("@cdn_"):] if attach_id.startswith("@cdn_") else attach_id
             aes_key = appattach.find("aeskey").text or ""
             total_len = int(appattach.find("totallen").text or "0")
             file_ext = appattach.find("fileext").text or ""
@@ -325,7 +331,7 @@ class GeWeClient:
             aesKey=aes_key,
             fileId=attach_id,
             totalSize=total_len,
-            type="file",
+            type=5,
             suffix=file_ext,
         )
         self._require_dict(data, context="File download response")
