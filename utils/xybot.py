@@ -470,6 +470,10 @@ class XYBot:
 
         # 处理一下自己发的消息
         to_wxid = message.get("ToWxid", "")
+        # 私聊中自己发送的消息直接忽略，避免对自己（或本号发出的消息）自动回复
+        if message.get("FromWxid") == self.wxid and isinstance(to_wxid, str) and not to_wxid.endswith("@chatroom"):
+            logger.debug(f"忽略私聊中自己发送的消息: FromWxid={message.get('FromWxid')}, ToWxid={to_wxid}")
+            return
         if message.get("FromWxid") == self.wxid and isinstance(to_wxid, str) and to_wxid.endswith("@chatroom"):
             message["FromWxid"], message["ToWxid"] = message["ToWxid"], message["FromWxid"]
 
