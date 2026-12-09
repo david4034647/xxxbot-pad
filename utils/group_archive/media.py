@@ -83,11 +83,56 @@ class MediaStorage:
         }
 
 
+    def delete_by_sha256(self, sha256: str) -> bool:
+        """删除指定内容哈希对应的媒体文件（不限扩展名），返回是否有文件被删除。"""
+        if not sha256 or len(sha256) < 8:
+            return False
+        removed = False
+        folder = self.root / sha256[:2] / sha256[2:4]
+        if folder.is_dir():
+            for path in folder.glob(sha256 + "*"):
+                try:
+                    path.unlink()
+                    removed = True
+                except OSError:
+                    pass
+        return removed
+
+    def sweep_orphans(self, valid_sha256: set, min_age_seconds: float = 600) -> int:
+        """清理存储目录下没有任何数据库记录引用的孤儿文件。
+
+        min_age_seconds 秒内新建的文件跳过，避免与正在下载的任务竞争。
+        返回删除的文件数。
+        """
+        removed = 0
+        now = time.time()
+        for path in self.root.glob("*/*/*"):
+            if not path.is_file():
+                continue
+            if path.name.split(".")[0] in valid_sha256:
+                continue
+            try:
+                if now - path.stat().st_mtime < min_age_seconds:
+                    continue
+                path.unlink()
+                removed += 1
+            except OSError:
+                continue
+        for pattern in ("*/*", "*"):
+            for folder in self.root.glob(pattern):
+                if folder.is_dir():
+                    try:
+                        folder.rmdir()
+                    except OSError:
+                        pass
+        return removed
+
+
 class ArchiveMediaService:
     def __init__(self, repository, gewe_bot, storage: MediaStorage, *, concurrency: int = 4,
                  max_attempts: int = 5, base_backoff_seconds: float = 1.0,
                  max_backoff_seconds: float = 300.0, flush_interval_ms: int = 1000,
-                 batch_size: int = 100) -> None:
+                 batch_size: int = 100, voice_transcriber=None) -> None:
         self.repository = repository
         self.bot = gewe_bot
         self.storage = storage
@@ -97,6 +142,7 @@ class ArchiveMediaService:
         self.max_backoff_seconds = max_backoff_seconds
         self.flush_interval_ms = flush_interval_ms
         self.batch_size = batch_size
+        self.voice_transcriber = voice_transcriber
         self._semaphore = asyncio.Semaphore(self.concurrency)
         self._closed = asyncio.Event()
         self._active = set()
@@ -128,6 +174,16 @@ class ArchiveMediaService:
                     data, filename, mime = downloaded, job["filename"], job.get("mime_type") or ""
                 record = await asyncio.to_thread(self.storage.save_bytes, data, filename, mime)
                 await self.repository.complete_media(job["id"], record)
+                if job["kind"] == "voice" and self.voice_transcriber is not None:
+                    try:
+                        text2 = await self.voice_transcriber.transcribe_silk(data)
+                        if text2:
+                            await self.repository.update_message_content_text(
+                                job["message_id"], "[语音] " + text2
+                            )
+                            log.info("voice transcribed, message %s: %s", job["message_id"], text2[:50])
+                    except Exception as exc:
+                        log.warning("voice transcribe failed, media %s: %s", job["id"], exc)
                 return True
             except asyncio.CancelledError:
                 await asyncio.shield(self.repository.fail_media(

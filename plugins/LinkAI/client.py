@@ -411,13 +411,12 @@ class LinkAIClient:
         def _build_kwargs():
             file_obj = io.BytesIO(content)
             opened.append(file_obj)
-            return {
-                "data": {
-                    "file": file_obj,
-                    "model": "whisper-1",
-                    "name": filename,
-                }
-            }
+            form = aiohttp.FormData()
+            form.add_field("model", "whisper-1")
+            form.add_field(
+                "file", file_obj, filename=filename or "voice.wav", content_type="audio/wav"
+            )
+            return {"data": form}
 
         try:
             response = await self._request_with_factory(

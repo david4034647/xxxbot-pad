@@ -294,7 +294,7 @@ class ArchiveRepository:
                 CREATE TABLE IF NOT EXISTS archived_media (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     message_id INTEGER NOT NULL REFERENCES archived_messages(id),
-                    kind TEXT NOT NULL CHECK(kind IN ('image', 'voice', 'file')),
+                    kind TEXT NOT NULL CHECK(kind IN ('image', 'voice', 'file', 'video')),
                     filename TEXT NOT NULL,
                     mime_type TEXT,
                     extension TEXT,
@@ -371,12 +371,15 @@ class ArchiveRepository:
                     existing = await fetch.fetchone()
                     if existing:
                         mapping[r["event_key"]] = existing[0]
-                kind = {3: "image", 34: "voice"}.get(r["msg_type"])
+                kind = {3: "image", 34: "voice", 43: "video"}.get(r["msg_type"])
                 if r["msg_type"] == 49 and r["app_msg_type"] == 6:
                     kind = "file"
                 if kind:
                     filename = "attachment"
                     extension = None
+                    if kind == "video":
+                        filename = "video.mp4"
+                        extension = ".mp4"
                     if kind == "file":
                         filename = "file"
                         try:
@@ -496,6 +499,66 @@ class ArchiveRepository:
         )
         row = await cur.fetchone()
         return dict(row) if row else None
+
+    async def enforce_message_retention(self, max_per_group: int) -> dict:
+        """每个群最多保留 max_per_group 条消息，超出的最旧消息连同其媒体记录一并删除。
+
+        返回 {"messages": 删除的消息数, "media_rows": 删除的媒体记录数,
+              "sha256": 被删媒体的内容哈希列表}，调用方据此清理不再被引用的文件。
+        """
+        result = {"messages": 0, "media_rows": 0, "sha256": []}
+        if not max_per_group or max_per_group <= 0:
+            return result
+        conn = self._connect()
+        cur = await conn.execute("SELECT DISTINCT group_wxid FROM archived_messages")
+        groups = [dict(row)["group_wxid"] for row in await cur.fetchall()]
+        ids = []
+        for group in groups:
+            cur = await conn.execute(
+                "SELECT id FROM archived_messages WHERE group_wxid = ? "
+                "ORDER BY id DESC LIMIT -1 OFFSET ?",
+                (group, max_per_group),
+            )
+            ids.extend(dict(row)["id"] for row in await cur.fetchall())
+        if not ids:
+            return result
+        for start in range(0, len(ids), 400):
+            batch = ids[start:start + 400]
+            marks = ",".join("?" for _ in batch)
+            cur = await conn.execute(
+                "SELECT DISTINCT sha256 FROM archived_media "
+                f"WHERE message_id IN ({marks}) AND sha256 IS NOT NULL AND sha256 != ''",
+                batch,
+            )
+            result["sha256"].extend(dict(row)["sha256"] for row in await cur.fetchall())
+            cur = await conn.execute(
+                f"DELETE FROM archived_media WHERE message_id IN ({marks})", batch
+            )
+            result["media_rows"] += max(cur.rowcount, 0)
+            cur = await conn.execute(
+                f"DELETE FROM archived_messages WHERE id IN ({marks})", batch
+            )
+            result["messages"] += max(cur.rowcount, 0)
+        await conn.commit()
+        return result
+
+    async def media_sha256_references(self) -> set:
+        """返回 archived_media 表中仍被引用的全部 sha256 集合。"""
+        conn = self._connect()
+        cur = await conn.execute(
+            "SELECT DISTINCT sha256 FROM archived_media "
+            "WHERE sha256 IS NOT NULL AND sha256 != ''"
+        )
+        return {dict(row)["sha256"] for row in await cur.fetchall()}
+
+    async def update_message_content_text(self, message_id: int, content_text: str) -> None:
+        """更新消息的内容摘要（如语音转文字结果）。"""
+        conn = self._connect()
+        await conn.execute(
+            "UPDATE archived_messages SET content_text = ? WHERE id = ?",
+            (content_text, message_id),
+        )
+        await conn.commit()
 
     async def count(self) -> int:
         db = self._conn

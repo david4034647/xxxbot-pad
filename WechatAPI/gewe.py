@@ -267,6 +267,19 @@ class GeWeClient:
         url = self._resolve_url(data["fileUrl"], self._download_base)
         return await self._http_download(url)
 
+    async def download_video_message(self, message):
+        """Download video bytes for a GeWe video message (msg_type 43)."""
+        xml = self._extract_xml(message)
+        if not xml:
+            raise ValueError("Video message has no XML content")
+        msg_id = message.get("NewMsgId") or message.get("MsgId", "")
+        data = await self.request("/message/downloadVideo", xml=xml, msgId=str(msg_id))
+        self._require_dict(data, context="Video download response")
+        if not data.get("fileUrl"):
+            raise RuntimeError("Video download returned no fileUrl")
+        url = self._resolve_url(data["fileUrl"], self._download_base)
+        return await self._http_download(url)
+
     async def download_file_message(self, message):
         """Download file attachment for a GeWe appmsg type-6 message.
 
