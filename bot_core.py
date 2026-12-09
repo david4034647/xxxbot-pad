@@ -583,27 +583,28 @@ async def start_group_archive(config, bot, root=None, queue=None):
         base_backoff_seconds=section.get("media-base-backoff-seconds", 1.0),
         flush_interval_ms=section.get("flush-interval-ms", 1000),
     )
-    max_messages_per_group = int(section.get("max-messages-per-group", 300) or 0)
-    cleanup_interval_seconds = float(section.get("cleanup-interval-seconds", 3600) or 3600)
+    archive_config_path = Path(__file__).resolve().parent / "main_config.toml"
 
-    if section.get("voice-transcribe", True):
+    def _reload_archive_section() -> dict:
         try:
-            from utils.group_archive.voice_asr import VoiceTranscriber
-
-            media.voice_transcriber = VoiceTranscriber(
-                model_name=str(section.get("whisper-model", "small")),
-                model_dir=str(Path(db_path).parent / "models"),
-            )
-            logger.info("group archive voice transcribe enabled, model={}", section.get("whisper-model", "small"))
-        except Exception as exc:
-            logger.warning("group archive voice transcribe disabled: {}", exc)
+            with archive_config_path.open("rb") as fh:
+                data = tomllib.load(fh)
+            return data.get("GroupArchive", {}) or {}
+        except Exception:
+            return section
 
     async def retention_loop():
-        """周期清理：超量消息删除 + 媒体文件级联清理 + 孤儿文件清扫。"""
+        """周期清理：超量消息删除 + 媒体文件级联清理 + 孤儿文件清扫。
+
+        每轮重新读取 main_config.toml 的 [GroupArchive]，修改配置无需重启容器。
+        """
         await asyncio.sleep(30)
         while True:
+            sec = _reload_archive_section()
+            max_per_group = int(sec.get("max-messages-per-group", 300) or 0)
+            interval = float(sec.get("cleanup-interval-seconds", 3600) or 3600)
             try:
-                stats = await repository.enforce_message_retention(max_messages_per_group)
+                stats = await repository.enforce_message_retention(max_per_group)
                 valid_hashes = await repository.media_sha256_references()
                 removed_files = 0
                 for digest in stats["sha256"]:
@@ -612,14 +613,14 @@ async def start_group_archive(config, bot, root=None, queue=None):
                 removed_files += storage.sweep_orphans(valid_hashes)
                 if stats["messages"] or removed_files:
                     logger.info(
-                        "group archive cleanup: %s message(s), %s media row(s), %s file(s) removed",
+                        "group archive cleanup: {} message(s), {} media row(s), {} file(s) removed",
                         stats["messages"], stats["media_rows"], removed_files,
                     )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("group archive cleanup failed: %s", exc)
-            await asyncio.sleep(cleanup_interval_seconds)
+                logger.warning("group archive cleanup failed: {}", exc)
+            await asyncio.sleep(interval)
 
     tasks = (
         asyncio.create_task(writer.run()),
