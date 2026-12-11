@@ -1,0 +1,12 @@
+enable = true
+
+# 被代答人配置（支持多人，每人可多个关键字）
+# name     : 显示名（用于意图识别与回复口吻）
+# keywords : 触发关键字列表，消息中包含任一关键字即命中（@昵称也会包含在文本中）
+# wxids    : 本人保护名单，这些 wxid 发送的消息不会被代答
+# enabled  : 该人员的单独开关
+[[targets]]
+name = "代伟"
+keywords = ["代伟", "David", "david"]
+wxids = ["david4034647"]
+enabled = true
