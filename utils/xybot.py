@@ -657,7 +657,18 @@ class XYBot:
         if getattr(self.bot, "protocol", None) == "gewe":
             # GeWe: use the client's download_image_message instead of PAD methods
             try:
-                image_bytes = await self.bot.download_image_message(message)
+                image_bytes = None
+                last_err = None
+                for _attempt in range(3):
+                    try:
+                        image_bytes = await self.bot.download_image_message(message)
+                        break
+                    except Exception as _e:
+                        last_err = _e
+                        if _attempt < 2:
+                            await asyncio.sleep(1.5 * (_attempt + 1))
+                if image_bytes is None:
+                    raise last_err
                 message["Content"] = base64.b64encode(image_bytes).decode('utf-8')
             except Exception as e:
                 logger.error(f"GeWe图片下载失败: {e}")
