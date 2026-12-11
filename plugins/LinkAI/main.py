@@ -991,7 +991,7 @@ class LinkAI(PluginBase):
         content = _field(message, "Content", None)
         image_bytes = _decode_image_payload(content)
         if image_bytes is None:
-            await self._send_text(bot, message, "无法解析图片内容。")
+            logger.debug("LinkAI: 图片内容无法解析(Content非字节/base64)，跳过图片识别")
             return False
         if len(image_bytes) > _MAX_IMAGE_BYTES:
             await self._send_text(bot, message, "图片过大，无法处理。")
