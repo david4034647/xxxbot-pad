@@ -1069,6 +1069,25 @@ class XYBot:
         message["Content"] = text
         message["Quote"] = quote_message
 
+                    # 引用消息二次分发为 文本/@消息 事件，让AI插件也能响应引用提问
+        _quote_content = (message.get("Content", "") or "").strip()
+        if _quote_content:
+            try:
+                _ats = message.get("Ats", []) or []
+                _nick = getattr(self.bot, "nickname", "") or ""
+                _alias = getattr(self.bot, "alias", "") or ""
+                _is_at = (
+                    getattr(self.bot, "wxid", "") in _ats
+                    or (_nick and f"@{_nick}" in _quote_content)
+                    or (_alias and f"@{_alias}" in _quote_content)
+                )
+                if _is_at:
+                    await EventManager.emit("at_message", self.bot, message)
+                else:
+                    await EventManager.emit("text_message", self.bot, message)
+            except Exception as _e:
+                logger.error("引用消息二次分发失败: {}", _e)
+
         logger.info("收到引用消息: 消息ID:{} 来自:{} 发送人:{} 内容:{} 引用:{}",
                     message.get("MsgId", ""), message["FromWxid"],
                     message["SenderWxid"], message["Content"], message["Quote"])
