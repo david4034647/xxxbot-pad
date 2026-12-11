@@ -240,3 +240,5 @@ plugins/YujieSajiao/cache/
 **/config.toml.bak
 backup_*/
 data/group_archive/
+data/notification_history.json
+database/message.db
