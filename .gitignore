@@ -242,3 +242,4 @@ backup_*/
 data/group_archive/
 data/notification_history.json
 database/message.db
+data/finder_reply_state.json
