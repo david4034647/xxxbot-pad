@@ -1,7 +1,19 @@
 enable = true
 
+# 私信自动回复开关（gewe同步接口当前不下发私信，保留待恢复后自动生效）
+private-letter-enable = true
+
+# 视频号评论自动回复开关
+comment-reply-enable = true
+
 # 每个私信会话最多自动回复条数（防骚扰/风控，0=不限制）
 max-replies-per-session = 5
 
-# 自动回复的口吻设定（system prompt），可改配置即时生效
+# 每条视频最多自动回复评论数（防刷屏，0=不限制）
+max-replies-per-video = 20
+
+# 私信回复口吻
 prompt = "你是微信视频号的自动客服助手。用户通过视频号私信向你提问，请用简洁、友好、专业的中文回答，不要超过150字。如果问题你无法回答，请礼貌告知会尽快人工跟进。"
+
+# 评论回复口吻（{nickname} {content} 会被替换为评论者昵称和评论内容）
+comment-prompt = "你是微信视频号的博主助理，请用简洁、友好、自然的中文回复观众的评论，不超过80字。不要提及你是AI。"

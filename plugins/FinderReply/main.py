@@ -25,9 +25,9 @@ def _read_secret(name, default=""):
 
 class FinderReply(PluginBase):
     name = "FinderReply"
-    description = "视频号私信轮询接收与自动回复"
+    description = "视频号私信/评论轮询接收与自动回复"
     author = "david"
-    version = "1.1.0"
+    version = "1.2.0"
     priority = 60
 
     def __init__(self):
@@ -49,6 +49,7 @@ class FinderReply(PluginBase):
         except Exception as e:
             logger.error(f"FinderReply: 初始化LinkAI客户端失败: {e}")
             self.client = None
+        self._my_finder = None  # 缓存自己的视频号username
 
     @staticmethod
     def _load_config():
@@ -78,15 +79,22 @@ class FinderReply(PluginBase):
         token = _read_secret("token")
         payload = {"appId": _read_secret("app_id"), **payload}
         headers = {"X-GEWE-TOKEN": token, "Content-Type": "application/json"}
-        timeout = aiohttp.ClientTimeout(total=20)
+        timeout = aiohttp.ClientTimeout(total=25)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(base + route, json=payload, headers=headers) as resp:
                 return await resp.json(content_type=None)
 
+    async def _get_my_finder(self):
+        if self._my_finder:
+            return self._my_finder
+        resp = await self._gewe_post("/gewe/v2/api/finder/getProfile", {})
+        data = resp.get("data") or {}
+        self._my_finder = data.get("mainFinderUsername")
+        return self._my_finder
+
     @staticmethod
     def _parse_sync(resp):
-        """兼容两种返回：ret=200 时 data.list / data.keyBuff；
-        ret=500(空增量) 时 data.detail 为内层JSON字符串，含 key_bUff.buffer。"""
+        """私信同步：兼容 ret=200 的 data.list 与 ret=500(空增量) detail 内层JSON。"""
         if not isinstance(resp, dict):
             return [], None
         data = resp.get("data") or {}
@@ -103,35 +111,19 @@ class FinderReply(PluginBase):
             return inner_data.get("list", []) or [], kb
         return [], None
 
-    @schedule('interval', seconds=30)
-    async def poll_finder_messages(self, bot: WechatAPIClient):
-        try:
-            cfg = self._load_config()
-            self.enable = cfg.get("enable", True)
-        except Exception:
-            return
-        if not self.enable or self.client is None:
-            return
-        if not getattr(bot, "wxid", None):
-            return
-
-        state = self._load_state()
-        is_first_run = "keyBuff" not in state
-        key_buff = state.get("keyBuff", "")
+    # ---- 私信轮询 ----
+    async def _poll_private_letters(self, cfg, state):
         replied = set(state.get("replied", []))
         counts = state.get("counts", {})
         max_replies = int(cfg.get("max-replies-per-session", 5))
+        is_first_run = "keyBuff" not in state
+        key_buff = state.get("keyBuff", "")
 
-        try:
-            resp = await self._gewe_post("/gewe/v2/api/finder/syncPrivateLetterMsg",
-                                         {"keyBuff": key_buff})
-            msg_list, new_key_buff = self._parse_sync(resp)
-        except Exception as e:
-            logger.error(f"FinderReply: 同步私信失败: {e}")
-            return
+        resp = await self._gewe_post("/gewe/v2/api/finder/syncPrivateLetterMsg",
+                                     {"keyBuff": key_buff})
+        msg_list, new_key_buff = self._parse_sync(resp)
 
         if is_first_run:
-            # 首次运行只建立水位，不对历史消息批量回复
             for item in msg_list:
                 msg = (item.get("content", {}) or {}).get("msg", {}) or {}
                 mid = str(msg.get("NewMsgId", ""))
@@ -141,8 +133,7 @@ class FinderReply(PluginBase):
                 state["keyBuff"] = new_key_buff
             state["replied"] = list(replied)[-500:]
             state["counts"] = counts
-            self._save_state(state)
-            logger.info(f"FinderReply: 首次同步完成，记录 {len(msg_list)} 条历史消息水位，不做回复")
+            logger.info(f"FinderReply: 私信首次同步完成，记录 {len(msg_list)} 条历史水位，不回复")
             return
 
         for item in msg_list:
@@ -165,10 +156,10 @@ class FinderReply(PluginBase):
                 logger.info(f"FinderReply: 收到非文本私信(MsgType={msg_type})，暂不回复")
                 continue
             if max_replies > 0 and counts.get(session_id, 0) >= max_replies:
-                logger.info(f"FinderReply: 会话已达自动回复上限({max_replies})，跳过")
+                logger.info(f"FinderReply: 私信会话已达自动回复上限({max_replies})，跳过")
                 continue
 
-            reply = await self._gen_reply(cfg, text.strip())
+            reply = await self._gen_reply(cfg.get("prompt", ""), text.strip())
             if not reply:
                 continue
             try:
@@ -188,14 +179,127 @@ class FinderReply(PluginBase):
             state["keyBuff"] = new_key_buff
         state["replied"] = list(replied)[-500:]
         state["counts"] = counts
+
+    # ---- 评论轮询 ----
+    async def _poll_comments(self, cfg, state, my_finder):
+        replied = set(state.get("comment_replied", []))
+        video_counts = state.get("comment_counts", {})
+        max_per_video = int(cfg.get("max-replies-per-video", 20))
+        is_first_run = "comment_init" not in state
+
+        resp = await self._gewe_post("/gewe/v2/api/finder/mentionList", {
+            "myUserName": my_finder, "myRoleType": 3, "lastBuff": "", "reqScene": 4})
+        data = resp.get("data") or {}
+        mentions = (data.get("list") or {}).get("mentions") or []
+        mentions.sort(key=lambda x: x.get("createtime", 0))
+
+        if is_first_run:
+            for m in mentions:
+                replied.add(str(m.get("mentionId", "")))
+            state["comment_replied"] = list(replied)[-500:]
+            state["comment_counts"] = video_counts
+            state["comment_init"] = True
+            logger.info(f"FinderReply: 评论首次同步完成，记录 {len(mentions)} 条历史水位，不回复")
+            return
+
+        new_mentions = [m for m in mentions
+                        if str(m.get("mentionId", "")) and str(m.get("mentionId", "")) not in replied]
+        if not new_mentions:
+            return
+
+        # 拉取自己主页视频，建立 objectId -> 视频信息 映射（评论回复需要sessionBuffer等）
+        video_map = {}
+        try:
+            up = await self._gewe_post("/gewe/v2/api/finder/userPage",
+                                       {"toUserName": my_finder, "lastBuffer": "", "maxId": 0})
+            for v in ((up.get("data") or {}).get("object") or []):
+                video_map[str(v.get("id"))] = v
+        except Exception as e:
+            logger.error(f"FinderReply: 获取视频列表失败: {e}")
+            return
+
+        for m in new_mentions:
+            mid = str(m.get("mentionId", ""))
+            replied.add(mid)
+            nickname = m.get("nickname") or ((m.get("contact") or {}).get("contact") or {}).get("nickname", "")
+            comment_text = (m.get("mentionContent") or "").strip()
+            obj_id = str(m.get("refObjectId", ""))
+            if not comment_text:
+                logger.info("FinderReply: 评论无文本内容，跳过")
+                continue
+            if max_per_video > 0 and video_counts.get(obj_id, 0) >= max_per_video:
+                logger.info(f"FinderReply: 视频 {obj_id} 评论回复已达上限({max_per_video})，跳过")
+                continue
+            video = video_map.get(obj_id)
+            if not video:
+                logger.error(f"FinderReply: 找不到评论对应视频 {obj_id}，跳过")
+                continue
+
+            prompt = cfg.get("comment-prompt", "")
+            user_msg = f"观众 {nickname} 评论了你的视频：{comment_text}"
+            reply = await self._gen_reply(prompt, user_msg)
+            if not reply:
+                continue
+            try:
+                send_resp = await self._gewe_post("/gewe/v2/api/finder/comment", {
+                    "content": reply,
+                    "objectId": m.get("refObjectId"),
+                    "sessionBuffer": video.get("sessionBuffer"),
+                    "objectNonceId": video.get("objectNonceId"),
+                    "opType": 0,
+                    "myUserName": my_finder,
+                    "myRoleType": 3,
+                    "replyUserName": m.get("username"),
+                    "refCommentId": m.get("refCommentId"),
+                    "rootCommentId": m.get("refCommentId"),
+                    "commentId": str(m.get("mentionId")),
+                    "proxyIp": "",
+                })
+                if isinstance(send_resp, dict) and send_resp.get("ret") == 200:
+                    video_counts[obj_id] = video_counts.get(obj_id, 0) + 1
+                    logger.info(f"FinderReply: 已回复 {nickname} 的评论: {comment_text[:20]}")
+                else:
+                    logger.error(f"FinderReply: 回复评论失败: {str(send_resp)[:120]}")
+            except Exception as e:
+                logger.error(f"FinderReply: 回复评论异常: {e}")
+
+        state["comment_replied"] = list(replied)[-500:]
+        state["comment_counts"] = video_counts
+
+    @schedule('interval', seconds=30)
+    async def poll_finder_messages(self, bot: WechatAPIClient):
+        try:
+            cfg = self._load_config()
+            self.enable = cfg.get("enable", True)
+        except Exception:
+            return
+        if not self.enable or self.client is None:
+            return
+        if not getattr(bot, "wxid", None):
+            return
+
+        state = self._load_state()
+        try:
+            if cfg.get("private-letter-enable", True):
+                await self._poll_private_letters(cfg, state)
+        except Exception as e:
+            logger.error(f"FinderReply: 私信轮询异常: {e}")
+        try:
+            if cfg.get("comment-reply-enable", True):
+                my_finder = await self._get_my_finder()
+                if my_finder:
+                    await self._poll_comments(cfg, state, my_finder)
+                else:
+                    logger.error("FinderReply: 未获取到自己的视频号username")
+        except Exception as e:
+            logger.error(f"FinderReply: 评论轮询异常: {e}")
         self._save_state(state)
 
-    async def _gen_reply(self, cfg, text):
-        prompt = cfg.get("prompt", "你是微信视频号的自动客服，请简洁友好地回答用户的私信问题。")
+    async def _gen_reply(self, prompt, user_msg):
         try:
             result = await self.client.chat([
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": text},
+                {"role": "system", "content": prompt or "请简洁友好地回复。"},
+                {"role": "user", "content": user_msg},
             ])
             return (getattr(result, "text", "") or "").strip() or None
         except Exception as e:
