@@ -31,10 +31,11 @@ class ProxyReply(PluginBase):
         try:
             with open(_LINKAI_CFG_PATH, "rb") as f:
                 lcfg = tomllib.load(f)
+            sec = lcfg.get("LinkAI", lcfg)  # api-key在[LinkAI]段下，兼容顶层写法
             self.client = LinkAIClient(
-                api_key=lcfg.get("api-key", ""),
-                base_url=lcfg.get("base-url", "https://api.link-ai.tech"),
-                app_code=lcfg.get("app-code", "42RTAKcw"),
+                api_key=sec.get("api-key", ""),
+                base_url=sec.get("base-url", "https://api.link-ai.tech"),
+                app_code=sec.get("app-code", "42RTAKcw"),
             )
         except Exception as e:
             logger.error(f"ProxyReply: 初始化LinkAI客户端失败: {e}")

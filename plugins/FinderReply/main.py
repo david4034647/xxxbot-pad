@@ -41,10 +41,11 @@ class FinderReply(PluginBase):
         try:
             with open(_LINKAI_CFG_PATH, "rb") as f:
                 lcfg = tomllib.load(f)
+            sec = lcfg.get("LinkAI", lcfg)  # api-key在[LinkAI]段下，兼容顶层写法
             self.client = LinkAIClient(
-                api_key=lcfg.get("api-key", ""),
-                base_url=lcfg.get("base-url", "https://api.link-ai.tech"),
-                app_code=lcfg.get("app-code", "42RTAKcw"),
+                api_key=sec.get("api-key", ""),
+                base_url=sec.get("base-url", "https://api.link-ai.tech"),
+                app_code=sec.get("app-code", "42RTAKcw"),
             )
         except Exception as e:
             logger.error(f"FinderReply: 初始化LinkAI客户端失败: {e}")
@@ -220,19 +221,21 @@ class FinderReply(PluginBase):
 
         for m in new_mentions:
             mid = str(m.get("mentionId", ""))
-            replied.add(mid)
             nickname = m.get("nickname") or ((m.get("contact") or {}).get("contact") or {}).get("nickname", "")
             comment_text = (m.get("mentionContent") or "").strip()
             obj_id = str(m.get("refObjectId", ""))
             if not comment_text:
+                replied.add(mid)  # 明确跳过：标记防重复
                 logger.info("FinderReply: 评论无文本内容，跳过")
                 continue
             if max_per_video > 0 and video_counts.get(obj_id, 0) >= max_per_video:
+                replied.add(mid)
                 logger.info(f"FinderReply: 视频 {obj_id} 评论回复已达上限({max_per_video})，跳过")
                 continue
             video = video_map.get(obj_id)
             if not video:
-                logger.error(f"FinderReply: 找不到评论对应视频 {obj_id}，跳过")
+                # 可能是userPage未翻页到该视频，下轮重试，不标记
+                logger.error(f"FinderReply: 找不到评论对应视频 {obj_id}，下轮重试")
                 continue
 
             prompt = cfg.get("comment-prompt", "")
@@ -256,6 +259,7 @@ class FinderReply(PluginBase):
                     "proxyIp": "",
                 })
                 if isinstance(send_resp, dict) and send_resp.get("ret") == 200:
+                    replied.add(mid)  # 成功才标记
                     video_counts[obj_id] = video_counts.get(obj_id, 0) + 1
                     logger.info(f"FinderReply: 已回复 {nickname} 的评论: {comment_text[:20]}")
                 else:
